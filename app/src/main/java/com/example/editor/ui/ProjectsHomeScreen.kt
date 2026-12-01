@@ -1,6 +1,7 @@
 package com.example.editor.ui
 
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -118,6 +119,7 @@ import java.util.Date
 import java.util.Locale
 
 private enum class PendingPhotoTool(val tabName: String) {
+  STUDIO("studio"),
   RETOUCH("retouch"),
   AI_BG("aibg"),
   FILTERS("filters"),
@@ -142,6 +144,7 @@ fun ProjectsHomeScreen(
   onOpenPhotoEditor: (projectId: String, imageUri: String?, initialTab: String) -> Unit,
   viewModel: ProjectsViewModel = viewModel(),
 ) {
+  val context = androidx.compose.ui.platform.LocalContext.current
   val projects by viewModel.projects.collectAsStateWithLifecycle()
   val settings by viewModel.settings.collectAsStateWithLifecycle()
   val isPreparing by viewModel.isPreparingProject.collectAsStateWithLifecycle()
@@ -153,6 +156,12 @@ fun ProjectsHomeScreen(
   var showAllProjectsSheet by remember { mutableStateOf(false) }
   var showFilterModeDialog by remember { mutableStateOf(false) }
   var renameTarget by remember { mutableStateOf<TimelineProject?>(null) }
+
+  val launchSafely: (() -> Unit) -> Unit = { block ->
+    runCatching(block).onFailure {
+      Toast.makeText(context, "No media picker available on this device", Toast.LENGTH_SHORT).show()
+    }
+  }
 
   val photoPicker = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.PickVisualMedia(),
@@ -287,8 +296,10 @@ fun ProjectsHomeScreen(
           ),
           testTag = "photo_editor_hero_btn",
           onClick = {
-            pendingPhotoTool = PendingPhotoTool.RETOUCH
-            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            pendingPhotoTool = PendingPhotoTool.STUDIO
+            launchSafely {
+              photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            }
           },
           modifier = Modifier.weight(1f),
         )
@@ -315,7 +326,9 @@ fun ProjectsHomeScreen(
           testTag = "quick_tool_ai_bg",
           onClick = {
             pendingPhotoTool = PendingPhotoTool.AI_BG
-            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            launchSafely {
+              photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            }
           },
           modifier = Modifier.weight(1f),
         ) {
@@ -336,7 +349,9 @@ fun ProjectsHomeScreen(
           testTag = "quick_tool_retouch",
           onClick = {
             pendingPhotoTool = PendingPhotoTool.RETOUCH
-            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            launchSafely {
+              photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            }
           },
           modifier = Modifier.weight(1f),
         ) {
@@ -360,7 +375,9 @@ fun ProjectsHomeScreen(
           testTag = "quick_tool_speed_ramp",
           onClick = {
             pendingVideoTool = PendingVideoTool.SPEED
-            videoQuickPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+            launchSafely {
+              videoQuickPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+            }
           },
           modifier = Modifier.weight(1f),
         ) {
@@ -372,7 +389,9 @@ fun ProjectsHomeScreen(
           testTag = "quick_tool_captions",
           onClick = {
             pendingVideoTool = PendingVideoTool.CAPTIONS
-            videoQuickPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+            launchSafely {
+              videoQuickPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+            }
           },
           modifier = Modifier.weight(1f),
         ) {
@@ -512,7 +531,9 @@ fun ProjectsHomeScreen(
           onClick = {
             showFilterModeDialog = false
             pendingPhotoTool = PendingPhotoTool.FILTERS
-            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            launchSafely {
+              photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            }
           },
           colors = ButtonDefaults.buttonColors(containerColor = EffectSky),
         ) {
@@ -524,7 +545,9 @@ fun ProjectsHomeScreen(
           onClick = {
             showFilterModeDialog = false
             pendingVideoTool = PendingVideoTool.FILTERS
-            videoQuickPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+            launchSafely {
+              videoQuickPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+            }
           },
         ) {
           Text("Edit Video", color = CyanAccent)

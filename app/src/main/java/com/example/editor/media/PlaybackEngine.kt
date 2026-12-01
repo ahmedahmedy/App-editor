@@ -265,11 +265,12 @@ class PlaybackEngine(
       player.prepare()
       player.seekTo(targetSourceMs)
     } else {
-      if (lastMainEffectsKey != effectKey) {
+      val effectsChanged = lastMainEffectsKey != effectKey
+      if (effectsChanged) {
         lastMainEffectsKey = effectKey
         player.setVideoEffects(buildPreviewEffects(activeClip))
       }
-      if (forceSeek || (player.playbackState != Player.STATE_BUFFERING && abs(player.currentPosition - targetSourceMs) > 220L)) {
+      if (forceSeek || effectsChanged || (player.playbackState != Player.STATE_BUFFERING && abs(player.currentPosition - targetSourceMs) > 220L)) {
         player.seekTo(targetSourceMs)
       }
     }

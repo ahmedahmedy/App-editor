@@ -328,7 +328,7 @@ class VideoExportManager(private val context: Context) {
       else -> Unit
     }
 
-    val removeAudio = clip.kind == ClipKind.IMAGE || trackMuted || clip.isMuted || clip.volume <= 0.01f
+    val removeAudio = clip.kind == ClipKind.IMAGE || !clip.sourceHasAudio || trackMuted || clip.isMuted || clip.volume <= 0.01f
     val audioProcessors = if (!removeAudio) {
       createAudioEffects(clip.volume).audioProcessors
     } else {
@@ -337,9 +337,12 @@ class VideoExportManager(private val context: Context) {
 
     val builder = EditedMediaItem.Builder(mediaItem)
       .setRemoveAudio(removeAudio)
-      .setDurationUs(clip.sourceSpanMs.coerceAtLeast(100L) * 1_000L)
-      .setFrameRate(fps)
       .setEffects(androidx.media3.transformer.Effects(audioProcessors, videoEffects))
+
+    if (clip.kind == ClipKind.IMAGE) {
+      builder.setDurationUs(clip.sourceSpanMs.coerceAtLeast(100L) * 1_000L)
+      builder.setFrameRate(fps)
+    }
 
     if (clip.kind == ClipKind.VIDEO && abs(clip.speed - 1.0f) > 0.02f) {
       builder.setSpeed(ConstantSpeedProvider(clip.speed))

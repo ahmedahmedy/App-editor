@@ -95,6 +95,7 @@ data class TimelineClip(
   val fadeInMs: Long = 0L,
   val fadeOutMs: Long = 0L,
   val transitionIn: TransitionType = TransitionType.NONE,
+  val sourceHasAudio: Boolean = true,
 ) {
   val sourceSpanMs: Long
     get() = (trimEndMs - trimStartMs).coerceAtLeast(100L)

@@ -2,6 +2,7 @@ package com.example.editor.ui
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -864,7 +865,11 @@ fun ExportProgressDialog(
                   putExtra(Intent.EXTRA_STREAM, Uri.parse(exportState.outputUri))
                   addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                context.startActivity(Intent.createChooser(shareIntent, "Share Video"))
+                runCatching {
+                  context.startActivity(Intent.createChooser(shareIntent, "Share Video"))
+                }.onFailure {
+                  Toast.makeText(context, "No sharing app available", Toast.LENGTH_SHORT).show()
+                }
               },
             ) {
               Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))

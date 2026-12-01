@@ -264,6 +264,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             scale = if (asOverlay) 0.42f else 1.0f,
             offsetX = if (asOverlay) 0.24f else 0f,
             offsetY = if (asOverlay) -0.22f else 0f,
+            sourceHasAudio = meta.isVideo && meta.isAudio,
           )
         }
 

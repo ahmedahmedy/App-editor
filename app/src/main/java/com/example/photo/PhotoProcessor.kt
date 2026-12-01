@@ -11,34 +11,29 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
+import android.graphics.PointF
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.media.FaceDetector
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.segmentation.Segmentation
-import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
-import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 class PhotoProcessor(private val context: Context) {
@@ -91,70 +86,18 @@ class PhotoProcessor(private val context: Context) {
 
   /**
    * Computes a foreground alpha mask (0..255 per pixel, same dimensions as source).
-   * Uses ML Kit Selfie Segmentation for people/portraits, and falls back to border-palette
-   * saliency segmentation when no human subject is detected so AI Bg Removal works on any photo.
+   * Uses Android's built-in FaceDetector for portrait geometry priors combined with
+   * border-palette background modeling and spatial feathering—fast, offline, and zero native bloat.
    */
   suspend fun extractForegroundMask(source: Bitmap): ByteArray = withContext(Dispatchers.Default) {
     val w = source.width
     val h = source.height
-    val mlKitMask = runMlKitSelfieMask(source)
-    if (mlKitMask != null) {
-      var fgCount = 0
-      for (b in mlKitMask) {
-        if ((b.toInt() and 0xFF) >= 128) fgCount++
-      }
-      val coverage = fgCount.toFloat() / (w * h).coerceAtLeast(1)
-      if (coverage in 0.03f..0.96f) {
-        return@withContext mlKitMask
-      }
-    }
-    computeBorderSaliencyMask(source)
-  }
+    val faceAnchor = detectPrimaryFace(source)
 
-  private suspend fun runMlKitSelfieMask(source: Bitmap): ByteArray? = suspendCancellableCoroutine { cont ->
-    val options = SelfieSegmenterOptions.Builder()
-      .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
-      .enableRawSizeMask()
-      .build()
-    val segmenter = Segmentation.getClient(options)
-    val image = InputImage.fromBitmap(source, 0)
-    segmenter.process(image)
-      .addOnSuccessListener { mask ->
-        val maskW = mask.width
-        val maskH = mask.height
-        val buffer: ByteBuffer = mask.buffer
-        buffer.rewind()
-        val floats = FloatArray(maskW * maskH)
-        buffer.asFloatBuffer().get(floats)
-        val srcW = source.width
-        val srcH = source.height
-        val out = ByteArray(srcW * srcH)
-        for (y in 0 until srcH) {
-          val my = ((y.toFloat() / srcH) * maskH).toInt().coerceIn(0, maskH - 1)
-          for (x in 0 until srcW) {
-            val mx = ((x.toFloat() / srcW) * maskW).toInt().coerceIn(0, maskW - 1)
-            val conf = floats[my * maskW + mx]
-            // Smooth ramp around 0.48 threshold for natural feathered edges
-            val alpha = (((conf - 0.35f) / 0.30f).coerceIn(0f, 1f) * 255f).toInt()
-            out[y * srcW + x] = alpha.toByte()
-          }
-        }
-        segmenter.close()
-        if (cont.isActive) cont.resume(out)
-      }
-      .addOnFailureListener {
-        segmenter.close()
-        if (cont.isActive) cont.resume(null)
-      }
-  }
-
-  private fun computeBorderSaliencyMask(source: Bitmap): ByteArray {
-    val w = source.width
-    val h = source.height
     val pixels = IntArray(w * h)
     source.getPixels(pixels, 0, w, 0, 0, w, h)
 
-    // Sample border strips to estimate background color distribution
+    // Sample top, left, and right border pixels to model background color
     var sumR = 0L
     var sumG = 0L
     var sumB = 0L
@@ -163,7 +106,8 @@ class PhotoProcessor(private val context: Context) {
     for (y in 0 until h) {
       val rowOffset = y * w
       for (x in 0 until w) {
-        if (x < margin || x >= w - margin || y < margin || y >= h - margin) {
+        val isOuterBorder = x < margin || x >= w - margin || y < margin || (faceAnchor == null && y >= h - margin)
+        if (isOuterBorder) {
           val c = pixels[rowOffset + x]
           sumR += Color.red(c)
           sumG += Color.green(c)
@@ -176,28 +120,112 @@ class PhotoProcessor(private val context: Context) {
     val bgG = (sumG / borderCount.coerceAtLeast(1)).toFloat()
     val bgB = (sumB / borderCount.coerceAtLeast(1)).toFloat()
 
-    // Compute color distance + center-weighted prior
-    val out = ByteArray(w * h)
+    val rawAlpha = FloatArray(w * h)
     val halfW = w / 2f
     val halfH = h / 2f
+
     for (y in 0 until h) {
-      val dy = (y - halfH) / halfH
       val rowOffset = y * w
+      val normY = y.toFloat() / h.coerceAtLeast(1)
+      val dy = (y - halfH) / halfH
       for (x in 0 until w) {
-        val dx = (x - halfW) / halfW
-        val distFromCenter = sqrt(dx * dx + dy * dy).coerceIn(0f, 1.4f)
+        val normX = x.toFloat() / w.coerceAtLeast(1)
         val c = pixels[rowOffset + x]
-        val dr = Color.red(c) - bgR
-        val dg = Color.green(c) - bgG
-        val db = Color.blue(c) - bgB
+        val r = Color.red(c)
+        val g = Color.green(c)
+        val b = Color.blue(c)
+
+        val dr = r - bgR
+        val dg = g - bgG
+        val db = b - bgB
         val colorDist = sqrt(dr * dr + dg * dg + db * db)
-        val centerBonus = (1f - distFromCenter * 0.55f).coerceAtLeast(0f) * 32f
-        val score = colorDist + centerBonus
-        val alpha = (((score - 44f) / 36f).coerceIn(0f, 1f) * 255f).toInt()
-        out[rowOffset + x] = alpha.toByte()
+
+        val priorBoost = if (faceAnchor != null) {
+          // Head ellipse around detected face + widening shoulders/torso down to bottom
+          val fdx = (normX - faceAnchor.cx) / (faceAnchor.eyeDist * 1.45f).coerceAtLeast(0.14f)
+          val fdy = (normY - faceAnchor.cy) / (faceAnchor.eyeDist * 1.85f).coerceAtLeast(0.16f)
+          val headDist = sqrt(fdx * fdx + fdy * fdy)
+          val headScore = if (headDist <= 1.25f) (1.25f - headDist) * 52f else 0f
+
+          val torsoTop = faceAnchor.cy + faceAnchor.eyeDist * 0.8f
+          val torsoScore = if (normY >= torsoTop) {
+            val shoulderHalfW = (faceAnchor.eyeDist * (2.6f + (normY - torsoTop) * 1.6f)).coerceIn(0.20f, 0.48f)
+            val tdx = abs(normX - faceAnchor.cx) / shoulderHalfW
+            if (tdx <= 1.15f) (1.15f - tdx) * 44f else 0f
+          } else 0f
+
+          max(headScore, torsoScore)
+        } else {
+          val dx = (x - halfW) / halfW
+          val distFromCenter = sqrt(dx * dx + dy * dy).coerceIn(0f, 1.4f)
+          (1f - distFromCenter * 0.55f).coerceAtLeast(0f) * 34f
+        }
+
+        val score = colorDist + priorBoost
+        rawAlpha[rowOffset + x] = ((score - 42f) / 38f).coerceIn(0f, 1f)
       }
     }
-    return out
+
+    // Fast separable 5-tap horizontal + vertical feathering for clean portrait edges
+    val passH = FloatArray(w * h)
+    for (y in 0 until h) {
+      val row = y * w
+      for (x in 0 until w) {
+        val x0 = (x - 2).coerceAtLeast(0)
+        val x1 = (x - 1).coerceAtLeast(0)
+        val x3 = (x + 1).coerceAtMost(w - 1)
+        val x4 = (x + 2).coerceAtMost(w - 1)
+        passH[row + x] = (rawAlpha[row + x0] + rawAlpha[row + x1] * 2f + rawAlpha[row + x] * 3f +
+          rawAlpha[row + x3] * 2f + rawAlpha[row + x4]) / 9f
+      }
+    }
+
+    val out = ByteArray(w * h)
+    for (y in 0 until h) {
+      val y0 = (y - 2).coerceAtLeast(0) * w
+      val y1 = (y - 1).coerceAtLeast(0) * w
+      val y2 = y * w
+      val y3 = (y + 1).coerceAtMost(h - 1) * w
+      val y4 = (y + 2).coerceAtMost(h - 1) * w
+      for (x in 0 until w) {
+        val smoothed = (passH[y0 + x] + passH[y1 + x] * 2f + passH[y2 + x] * 3f +
+          passH[y3 + x] * 2f + passH[y4 + x]) / 9f
+        out[y2 + x] = (smoothed.coerceIn(0f, 1f) * 255f).roundToInt().toByte()
+      }
+    }
+    out
+  }
+
+  private data class FaceAnchor(val cx: Float, val cy: Float, val eyeDist: Float)
+
+  private fun detectPrimaryFace(source: Bitmap): FaceAnchor? {
+    return runCatching {
+      val maxDim = 280
+      val scale = (maxDim.toFloat() / max(source.width, source.height)).coerceAtMost(1f)
+      val scaledW = ((source.width * scale).toInt() / 2) * 2
+      val scaledH = (source.height * scale).toInt().coerceAtLeast(2)
+      if (scaledW < 8 || scaledH < 8) return null
+
+      val scaled = Bitmap.createScaledBitmap(source, scaledW, scaledH, true)
+      val rgb565 = scaled.copy(Bitmap.Config.RGB_565, false)
+      if (scaled != source) scaled.recycle()
+      if (rgb565 == null) return null
+
+      val faces = arrayOfNulls<FaceDetector.Face>(2)
+      val count = FaceDetector(scaledW, scaledH, 2).findFaces(rgb565, faces)
+      rgb565.recycle()
+      if (count <= 0) return null
+
+      val best = faces.filterNotNull().maxByOrNull { it.confidence() } ?: return null
+      if (best.confidence() < 0.35f) return null
+      val mid = PointF()
+      best.getMidPoint(mid)
+      FaceAnchor(
+        cx = (mid.x / scaledW).coerceIn(0.1f, 0.9f),
+        cy = (mid.y / scaledH).coerceIn(0.1f, 0.85f),
+        eyeDist = (best.eyesDistance() / min(scaledW, scaledH)).coerceIn(0.05f, 0.4f),
+      )
+    }.getOrNull()
   }
 
   suspend fun renderBitmap(
@@ -208,48 +236,67 @@ class PhotoProcessor(private val context: Context) {
   ): Bitmap = withContext(Dispatchers.Default) {
     val w = source.width
     val h = source.height
+    val hasValidMask = foregroundMask != null && foregroundMask.size == w * h
 
-    // 1. Color Matrix (Filter + Retouch Adjustments) on source
-    val adjusted = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-    run {
-      val canvas = Canvas(adjusted)
-      val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-      paint.colorFilter = ColorMatrixColorFilter(buildColorMatrix(state))
-      canvas.drawBitmap(source, 0f, 0f, paint)
-    }
-
-    // 2. Soft Glow / Portrait Retouch
-    val retouched = if (state.softGlow > 0.02f) {
-      applySoftGlow(adjusted, state.softGlow).also { adjusted.recycle() }
+    // 1. Prepare Foreground Copy (with optional Face Retouch)
+    val foregroundBmp = if (state.faceRetouchEnabled && (state.skinSmooth > 0.02f || state.faceBrighten > 0.02f)) {
+      applyEdgePreservingFaceRetouch(
+        src = source,
+        mask = if (hasValidMask) foregroundMask else null,
+        smoothAmount = state.skinSmooth,
+        brightenAmount = state.faceBrighten,
+      )
     } else {
-      adjusted
+      source.copy(Bitmap.Config.ARGB_8888, true)
     }
 
-    // 3. Background Removal / Replacement
-    val composited = if (state.bgRemoved && foregroundMask != null &&
-      foregroundMask.size == w * h && state.bgMode != BgReplaceMode.KEEP_ORIGINAL
-    ) {
-      compositeWithMask(retouched, foregroundMask, state.bgMode).also { retouched.recycle() }
+    // 2. Apply Background Blur & Background Enhancer if segmented
+    val bgCombined = if (hasValidMask && (state.bgBlurEnabled || state.bgEnhancerEnabled)) {
+      composeBackgroundAndForeground(
+        source = source,
+        foreground = foregroundBmp,
+        mask = foregroundMask!!,
+        state = state,
+      ).also { foregroundBmp.recycle() }
     } else {
-      retouched
+      foregroundBmp
     }
 
-    // 4. Vignette
-    if (state.vignette > 0.02f && (!state.bgRemoved || state.bgMode != BgReplaceMode.TRANSPARENT)) {
-      applyVignette(composited, state.vignette)
+    // 3. Apply Auto Enhance (Clarity + Sharpen + Vibrance/Contrast)
+    val enhanced = if (state.enhanceEnabled && state.enhanceStrength > 0.02f) {
+      applyAutoEnhance(bgCombined, state.enhanceStrength).also { bgCombined.recycle() }
+    } else {
+      bgCombined
+    }
+
+    // 4. Apply Global Colors / Filter Presets
+    val colored = if (state.hasAnyColorAdjustments) {
+      val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+      val canvas = Canvas(out)
+      val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        colorFilter = ColorMatrixColorFilter(buildColorMatrix(state))
+      }
+      canvas.drawBitmap(enhanced, 0f, 0f, paint)
+      enhanced.recycle()
+      if (state.vignette > 0.02f && !state.isTransparentCutout) {
+        applyVignette(out, state.vignette)
+      }
+      out
+    } else {
+      enhanced
     }
 
     // 5. Rotation & Flip
     val transformed = if (state.rotationDegrees != 0f || state.flipHorizontal) {
       val m = Matrix().apply {
-        if (state.flipHorizontal) postScale(-1f, 1f, w / 2f, h / 2f)
+        if (state.flipHorizontal) postScale(-1f, 1f, colored.width / 2f, colored.height / 2f)
         if (state.rotationDegrees != 0f) postRotate(state.rotationDegrees)
       }
-      Bitmap.createBitmap(composited, 0, 0, composited.width, composited.height, m, true).also {
-        if (it != composited) composited.recycle()
+      Bitmap.createBitmap(colored, 0, 0, colored.width, colored.height, m, true).also {
+        if (it != colored) colored.recycle()
       }
     } else {
-      composited
+      colored
     }
 
     // 6. Optional Text Overlay
@@ -260,19 +307,21 @@ class PhotoProcessor(private val context: Context) {
     transformed
   }
 
-  private fun compositeWithMask(
-    fgSource: Bitmap,
+  private fun composeBackgroundAndForeground(
+    source: Bitmap,
+    foreground: Bitmap,
     mask: ByteArray,
-    bgMode: BgReplaceMode,
+    state: PhotoEditState,
   ): Bitmap {
-    val w = fgSource.width
-    val h = fgSource.height
+    val w = source.width
+    val h = source.height
     val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(out)
 
-    // Draw replacement background layer
-    when (bgMode) {
-      BgReplaceMode.TRANSPARENT, BgReplaceMode.KEEP_ORIGINAL -> Unit
+    val replaceMode = if (state.bgEnhancerEnabled) state.bgMode else BgReplaceMode.KEEP_ORIGINAL
+
+    when (replaceMode) {
+      BgReplaceMode.TRANSPARENT -> Unit
       BgReplaceMode.SOLID_WHITE -> canvas.drawColor(Color.WHITE)
       BgReplaceMode.SOLID_DARK -> canvas.drawColor(Color.parseColor("#0B0D14"))
       BgReplaceMode.GRADIENT_SUNSET -> {
@@ -297,51 +346,200 @@ class PhotoProcessor(private val context: Context) {
         }
         canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
       }
-      BgReplaceMode.BLUR_BG -> {
-        // Fast downscale-upscale Gaussian-like blur on background copy
-        val downW = max(12, w / 16)
-        val downH = max(12, h / 16)
-        val tiny = Bitmap.createScaledBitmap(fgSource, downW, downH, true)
-        val blurred = Bitmap.createScaledBitmap(tiny, w, h, true)
-        tiny.recycle()
-        canvas.drawBitmap(blurred, 0f, 0f, null)
-        blurred.recycle()
+      BgReplaceMode.KEEP_ORIGINAL -> {
+        // Build background bitmap (enhanced and/or bokeh blurred)
+        var bgWork = source.copy(Bitmap.Config.ARGB_8888, true)
+
+        if (state.bgEnhancerEnabled && state.bgEnhanceBoost > 0.02f) {
+          val boost = state.bgEnhanceBoost
+          val enhancedBg = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+          val bgCanvas = Canvas(enhancedBg)
+          val satMatrix = ColorMatrix().apply { setSaturation(1f + boost * 0.55f) }
+          val c = 1f + boost * 0.22f
+          val bright = boost * 14f
+          val t = (-0.5f * c + 0.5f) * 255f + bright
+          val toneMatrix = ColorMatrix(
+            floatArrayOf(
+              c, 0f, 0f, 0f, t,
+              0f, c, 0f, 0f, t,
+              0f, 0f, c * (1f + boost * 0.06f), 0f, t + boost * 6f,
+              0f, 0f, 0f, 1f, 0f,
+            )
+          )
+          satMatrix.postConcat(toneMatrix)
+          val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            colorFilter = ColorMatrixColorFilter(satMatrix)
+          }
+          bgCanvas.drawBitmap(bgWork, 0f, 0f, p)
+          bgWork.recycle()
+          bgWork = enhancedBg
+        }
+
+        if (state.bgBlurEnabled && state.bgBlurStrength > 0.02f) {
+          val blurredBg = createBokehBlur(bgWork, state.bgBlurStrength)
+          bgWork.recycle()
+          bgWork = blurredBg
+        }
+
+        canvas.drawBitmap(bgWork, 0f, 0f, null)
+        bgWork.recycle()
       }
     }
 
-    // Apply alpha mask to foreground pixels
+    // Mask out foreground and draw cleanly on top of prepared background
     val fgMasked = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-    val pixels = IntArray(w * h)
-    fgSource.getPixels(pixels, 0, w, 0, 0, w, h)
-    for (i in pixels.indices) {
-      val origA = (pixels[i] ushr 24) and 0xFF
+    val fgPixels = IntArray(w * h)
+    foreground.getPixels(fgPixels, 0, w, 0, 0, w, h)
+    for (i in fgPixels.indices) {
+      val origA = (fgPixels[i] ushr 24) and 0xFF
       val maskA = mask[i].toInt() and 0xFF
       val newA = (origA * maskA) / 255
-      pixels[i] = (pixels[i] and 0x00FFFFFF) or (newA shl 24)
+      fgPixels[i] = (fgPixels[i] and 0x00FFFFFF) or (newA shl 24)
     }
-    fgMasked.setPixels(pixels, 0, w, 0, 0, w, h)
+    fgMasked.setPixels(fgPixels, 0, w, 0, 0, w, h)
     canvas.drawBitmap(fgMasked, 0f, 0f, null)
     fgMasked.recycle()
     return out
   }
 
-  private fun applySoftGlow(src: Bitmap, amount: Float): Bitmap {
+  private fun createBokehBlur(src: Bitmap, strength: Float): Bitmap {
     val w = src.width
     val h = src.height
-    val out = src.copy(Bitmap.Config.ARGB_8888, true)
-    val downW = max(16, w / 10)
-    val downH = max(16, h / 10)
-    val small = Bitmap.createScaledBitmap(src, downW, downH, true)
+    val divisor = (6f + strength.coerceIn(0f, 1f) * 28f).roundToInt().coerceIn(4, 34)
+    val downW = max(8, w / divisor)
+    val downH = max(8, h / divisor)
+    val pass1 = Bitmap.createScaledBitmap(src, downW, downH, true)
+    val midW = max(12, (downW * 1.4f).toInt())
+    val midH = max(12, (downH * 1.4f).toInt())
+    val pass2 = Bitmap.createScaledBitmap(pass1, midW, midH, true)
+    pass1.recycle()
+    val pass3 = Bitmap.createScaledBitmap(pass2, downW, downH, true)
+    pass2.recycle()
+    val out = Bitmap.createScaledBitmap(pass3, w, h, true)
+    pass3.recycle()
+    return out
+  }
+
+  private fun applyEdgePreservingFaceRetouch(
+    src: Bitmap,
+    mask: ByteArray?,
+    smoothAmount: Float,
+    brightenAmount: Float,
+  ): Bitmap {
+    val w = src.width
+    val h = src.height
+    val total = w * h
+
+    // Low-frequency blurred reference for edge-preserving smoothing
+    val smoothDivisor = 10
+    val small = Bitmap.createScaledBitmap(src, max(16, w / smoothDivisor), max(16, h / smoothDivisor), true)
+    val blurred = Bitmap.createScaledBitmap(small, w, h, true)
+    small.recycle()
+
+    val srcPx = IntArray(total)
+    val blurPx = IntArray(total)
+    src.getPixels(srcPx, 0, w, 0, 0, w, h)
+    blurred.getPixels(blurPx, 0, w, 0, 0, w, h)
+    blurred.recycle()
+
+    val smoothGain = smoothAmount.coerceIn(0f, 1f) * 0.78f
+    val brightGain = brightenAmount.coerceIn(0f, 1f) * 24f
+
+    for (i in 0 until total) {
+      val fgWeight = if (mask != null) (mask[i].toInt() and 0xFF) / 255f else 1f
+      if (fgWeight < 0.05f) continue
+
+      val p = srcPx[i]
+      val b = blurPx[i]
+      val r = (p ushr 16) and 0xFF
+      val g = (p ushr 8) and 0xFF
+      val bl = p and 0xFF
+
+      val br = (b ushr 16) and 0xFF
+      val bg = (b ushr 8) and 0xFF
+      val bb = b and 0xFF
+
+      // Preserve sharp high-contrast edges (eyes, glasses, hair, eyebrows)
+      val edgeDiff = (abs(r - br) + abs(g - bg) + abs(bl - bb)) / 3f
+      val edgePreserve = (1f - (edgeDiff / 26f)).coerceIn(0f, 1f)
+      val blend = smoothGain * edgePreserve * fgWeight
+
+      val lift = brightGain * fgWeight
+      val nr = ((r + (br - r) * blend) + lift).roundToInt().coerceIn(0, 255)
+      val ng = ((g + (bg - g) * blend) + lift * 0.96f).roundToInt().coerceIn(0, 255)
+      val nb = ((bl + (bb - bl) * blend) + lift * 0.90f).roundToInt().coerceIn(0, 255)
+      val a = (p ushr 24) and 0xFF
+      srcPx[i] = (a shl 24) or (nr shl 16) or (ng shl 8) or nb
+    }
+
+    return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+      setPixels(srcPx, 0, w, 0, 0, w, h)
+    }
+  }
+
+  private fun applyAutoEnhance(src: Bitmap, strength: Float): Bitmap {
+    val w = src.width
+    val h = src.height
+    val total = w * h
+
+    // 1. Tone & Vibrance boost via ColorMatrix
+    val toned = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    run {
+      val c = 1f + strength * 0.16f
+      val bright = strength * 6f
+      val t = (-0.5f * c + 0.5f) * 255f + bright
+      val cm = ColorMatrix().apply { setSaturation(1f + strength * 0.24f) }
+      cm.postConcat(
+        ColorMatrix(
+          floatArrayOf(
+            c, 0f, 0f, 0f, t,
+            0f, c, 0f, 0f, t,
+            0f, 0f, c, 0f, t,
+            0f, 0f, 0f, 1f, 0f,
+          )
+        )
+      )
+      val canvas = Canvas(toned)
+      val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        colorFilter = ColorMatrixColorFilter(cm)
+      }
+      canvas.drawBitmap(src, 0f, 0f, p)
+    }
+
+    // 2. Unsharp mask clarity
+    val small = Bitmap.createScaledBitmap(toned, max(24, w / 3), max(24, h / 3), true)
     val soft = Bitmap.createScaledBitmap(small, w, h, true)
     small.recycle()
-    val canvas = Canvas(out)
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      alpha = (amount.coerceIn(0f, 1f) * 140f).toInt()
-      xfermode = PorterDuffXfermode(PorterDuff.Mode.SCREEN)
-    }
-    canvas.drawBitmap(soft, 0f, 0f, paint)
+
+    val px = IntArray(total)
+    val softPx = IntArray(total)
+    toned.getPixels(px, 0, w, 0, 0, w, h)
+    soft.getPixels(softPx, 0, w, 0, 0, w, h)
+    toned.recycle()
     soft.recycle()
-    return out
+
+    val sharpen = strength.coerceIn(0f, 1f) * 0.65f
+    for (i in 0 until total) {
+      val p = px[i]
+      val s = softPx[i]
+      val a = (p ushr 24) and 0xFF
+      val r = (p ushr 16) and 0xFF
+      val g = (p ushr 8) and 0xFF
+      val b = p and 0xFF
+
+      val sr = (s ushr 16) and 0xFF
+      val sg = (s ushr 8) and 0xFF
+      val sb = s and 0xFF
+
+      val nr = (r + (r - sr) * sharpen).roundToInt().coerceIn(0, 255)
+      val ng = (g + (g - sg) * sharpen).roundToInt().coerceIn(0, 255)
+      val nb = (b + (b - sb) * sharpen).roundToInt().coerceIn(0, 255)
+      px[i] = (a shl 24) or (nr shl 16) or (ng shl 8) or nb
+    }
+
+    return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+      setPixels(px, 0, w, 0, 0, w, h)
+    }
   }
 
   private fun applyVignette(bitmap: Bitmap, amount: Float) {
@@ -397,7 +595,6 @@ class PhotoProcessor(private val context: Context) {
   private fun buildColorMatrix(state: PhotoEditState): ColorMatrix {
     val matrix = ColorMatrix()
 
-    // Base preset
     when (state.filterPreset) {
       PhotoFilterPreset.VIVID -> {
         matrix.postConcat(ColorMatrix().apply { setSaturation(1.38f) })
@@ -480,12 +677,10 @@ class PhotoProcessor(private val context: Context) {
       PhotoFilterPreset.ORIGINAL -> Unit
     }
 
-    // Saturation
     if (abs(state.saturation - 1.0f) > 0.01f) {
       matrix.postConcat(ColorMatrix().apply { setSaturation(state.saturation) })
     }
 
-    // Warmth
     if (abs(state.warmth) > 0.01f) {
       val w = state.warmth * 35f
       matrix.postConcat(
@@ -500,7 +695,6 @@ class PhotoProcessor(private val context: Context) {
       )
     }
 
-    // Contrast & Brightness
     val c = state.contrast
     val b = state.brightness * 255f
     val translate = (-0.5f * c + 0.5f) * 255f + b

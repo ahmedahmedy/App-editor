@@ -39,8 +39,8 @@ class PhotoEditorViewModel(application: Application) : AndroidViewModel(applicat
   private val _editState = MutableStateFlow(PhotoEditState())
   val editState: StateFlow<PhotoEditState> = _editState.asStateFlow()
 
-  private val _activeTab = MutableStateFlow(PhotoEditorTab.RETOUCH)
-  val activeTab: StateFlow<PhotoEditorTab> = _activeTab.asStateFlow()
+  private val _activeTab = MutableStateFlow<PhotoEditorTab?>(null)
+  val activeTab: StateFlow<PhotoEditorTab?> = _activeTab.asStateFlow()
 
   private val _previewImage = MutableStateFlow<ImageBitmap?>(null)
   val previewImage: StateFlow<ImageBitmap?> = _previewImage.asStateFlow()
@@ -53,9 +53,6 @@ class PhotoEditorViewModel(application: Application) : AndroidViewModel(applicat
 
   private val _isAiProcessing = MutableStateFlow(false)
   val isAiProcessing: StateFlow<Boolean> = _isAiProcessing.asStateFlow()
-
-  private val _isComparingOriginal = MutableStateFlow(false)
-  val isComparingOriginal: StateFlow<Boolean> = _isComparingOriginal.asStateFlow()
 
   private val _saveState = MutableStateFlow<PhotoSaveState>(PhotoSaveState.Idle)
   val saveState: StateFlow<PhotoSaveState> = _saveState.asStateFlow()
@@ -80,14 +77,6 @@ class PhotoEditorViewModel(application: Application) : AndroidViewModel(applicat
     val key = "$projectId|${initialUriString.orEmpty()}|${initialTabName.orEmpty()}"
     if (initializedKey == key) return
     initializedKey = key
-
-    _activeTab.value = when (initialTabName?.lowercase()) {
-      "aibg" -> PhotoEditorTab.AI_BG
-      "filters" -> PhotoEditorTab.FILTERS
-      "transform" -> PhotoEditorTab.TRANSFORM
-      "text" -> PhotoEditorTab.TEXT
-      else -> PhotoEditorTab.RETOUCH
-    }
 
     viewModelScope.launch {
       _isLoading.value = true
@@ -138,11 +127,104 @@ class PhotoEditorViewModel(application: Application) : AndroidViewModel(applicat
           loadBitmapFromUri(Uri.parse(localUri))
         }
 
-        if (initialTabName.equals("aibg", ignoreCase = true) && sourceBitmap != null) {
-          runAiBgRemoval()
+        val src = sourceBitmap
+        if (src != null) {
+          // Prepare segmentation mask up-front so Background Blur, Background Enhancer, and Face Retouch work instantaneously
+          ensureMaskLoaded(src)
+          when (initialTabName?.lowercase()) {
+            "aibg" -> {
+              _activeTab.value = PhotoEditorTab.BG_ENHANCER
+              _editState.value = PhotoEditState(
+                bgEnhancerEnabled = true,
+                bgMode = BgReplaceMode.TRANSPARENT,
+              )
+            }
+            "filters" -> {
+              _activeTab.value = PhotoEditorTab.COLORS
+              _editState.value = PhotoEditState(
+                colorsEnabled = true,
+                filterPreset = PhotoFilterPreset.VIVID,
+              )
+            }
+            "retouch" -> {
+              _activeTab.value = PhotoEditorTab.FACE_RETOUCH
+              _editState.value = PhotoEditState(
+                faceRetouchEnabled = true,
+                enhanceEnabled = true,
+              )
+            }
+            else -> {
+              // Full Result studio mode matching the reference UI
+              _activeTab.value = null
+              _editState.value = PhotoEditState(
+                bgBlurEnabled = true,
+                bgEnhancerEnabled = true,
+                faceRetouchEnabled = true,
+                enhanceEnabled = true,
+              )
+            }
+          }
+          schedulePreviewRender()
         }
       } finally {
         _isLoading.value = false
+      }
+    }
+  }
+
+  private suspend fun ensureMaskLoaded(src: Bitmap) {
+    if (foregroundMask != null) return
+    _isAiProcessing.value = true
+    try {
+      foregroundMask = processor.extractForegroundMask(src)
+    } finally {
+      _isAiProcessing.value = false
+    }
+  }
+
+  fun onToolSelected(tab: PhotoEditorTab) {
+    val currentOpen = _activeTab.value
+    if (currentOpen == tab) {
+      // Collapse adjustment tray if tapping already-open tool
+      _activeTab.value = null
+      return
+    }
+    _activeTab.value = tab
+
+    // Auto-enable the chosen enhancement if it wasn't active yet so user sees immediate live result
+    val cur = _editState.value
+    val updated = when (tab) {
+      PhotoEditorTab.BG_BLUR -> if (!cur.bgBlurEnabled) cur.copy(bgBlurEnabled = true) else cur
+      PhotoEditorTab.COLORS -> if (!cur.colorsEnabled) cur.copy(colorsEnabled = true) else cur
+      PhotoEditorTab.BG_ENHANCER -> if (!cur.bgEnhancerEnabled) cur.copy(bgEnhancerEnabled = true) else cur
+      PhotoEditorTab.FACE_RETOUCH -> if (!cur.faceRetouchEnabled) cur.copy(faceRetouchEnabled = true) else cur
+      PhotoEditorTab.ENHANCE -> if (!cur.enhanceEnabled) cur.copy(enhanceEnabled = true) else cur
+      PhotoEditorTab.TRANSFORM, PhotoEditorTab.TEXT -> cur
+    }
+    if (updated != cur) {
+      updateState(recordUndo = true) { updated }
+    }
+  }
+
+  fun closeToolTray() {
+    _activeTab.value = null
+  }
+
+  fun toggleToolEnabled(tab: PhotoEditorTab) {
+    val src = sourceBitmap
+    viewModelScope.launch {
+      if (src != null && (tab == PhotoEditorTab.BG_BLUR || tab == PhotoEditorTab.BG_ENHANCER || tab == PhotoEditorTab.FACE_RETOUCH)) {
+        ensureMaskLoaded(src)
+      }
+      updateState(recordUndo = true) { cur ->
+        when (tab) {
+          PhotoEditorTab.BG_BLUR -> cur.copy(bgBlurEnabled = !cur.bgBlurEnabled)
+          PhotoEditorTab.COLORS -> cur.copy(colorsEnabled = !cur.colorsEnabled)
+          PhotoEditorTab.BG_ENHANCER -> cur.copy(bgEnhancerEnabled = !cur.bgEnhancerEnabled)
+          PhotoEditorTab.FACE_RETOUCH -> cur.copy(faceRetouchEnabled = !cur.faceRetouchEnabled)
+          PhotoEditorTab.ENHANCE -> cur.copy(enhanceEnabled = !cur.enhanceEnabled)
+          else -> cur
+        }
       }
     }
   }
@@ -154,7 +236,12 @@ class PhotoEditorViewModel(application: Application) : AndroidViewModel(applicat
         val localUri = repository.persistPickedMediaLocally(project.id, uri, "jpg")
         val name = repository.resolveDisplayName(uri, "Photo Edit").substringBeforeLast('.')
         foregroundMask = null
-        val freshState = PhotoEditState()
+        val freshState = PhotoEditState(
+          bgBlurEnabled = true,
+          bgEnhancerEnabled = true,
+          faceRetouchEnabled = true,
+          enhanceEnabled = true,
+        )
         undoStack.clear()
         redoStack.clear()
         updateUndoFlags()
@@ -184,6 +271,8 @@ class PhotoEditorViewModel(application: Application) : AndroidViewModel(applicat
         _projectTitle.value = project.title
         repository.saveProject(project)
         loadBitmapFromUri(Uri.parse(localUri))
+        sourceBitmap?.let { ensureMaskLoaded(it) }
+        schedulePreviewRender()
       } finally {
         _isLoading.value = false
       }
@@ -192,19 +281,12 @@ class PhotoEditorViewModel(application: Application) : AndroidViewModel(applicat
 
   private suspend fun loadBitmapFromUri(uri: Uri) {
     val bmp = processor.loadOrientedBitmap(uri, maxDim = 1440) ?: return
+    renderJob?.cancel()
+    renderJob = null
     sourceBitmap?.recycle()
     sourceBitmap = bmp
     _originalImage.value = bmp.asImageBitmap()
     _previewImage.value = bmp.asImageBitmap()
-    schedulePreviewRender()
-  }
-
-  fun setActiveTab(tab: PhotoEditorTab) {
-    _activeTab.value = tab
-  }
-
-  fun setComparingOriginal(comparing: Boolean) {
-    _isComparingOriginal.value = comparing
   }
 
   fun updateState(recordUndo: Boolean = true, transform: (PhotoEditState) -> PhotoEditState) {
@@ -237,38 +319,17 @@ class PhotoEditorViewModel(application: Application) : AndroidViewModel(applicat
     schedulePreviewRender()
   }
 
-  fun resetEdits() {
+  fun resetAllEdits() {
     updateState(recordUndo = true) { PhotoEditState() }
   }
 
-  fun runAiBgRemoval(targetMode: BgReplaceMode = BgReplaceMode.TRANSPARENT) {
+  fun runAiCutout(targetMode: BgReplaceMode = BgReplaceMode.TRANSPARENT) {
     val src = sourceBitmap ?: return
     viewModelScope.launch {
-      _isAiProcessing.value = true
-      try {
-        val mask = foregroundMask ?: processor.extractForegroundMask(src).also {
-          foregroundMask = it
-        }
-        if (mask.isNotEmpty()) {
-          updateState(recordUndo = true) {
-            it.copy(bgRemoved = true, bgMode = targetMode)
-          }
-        }
-      } finally {
-        _isAiProcessing.value = false
+      ensureMaskLoaded(src)
+      updateState(recordUndo = true) {
+        it.copy(bgEnhancerEnabled = true, bgMode = targetMode)
       }
-    }
-  }
-
-  fun selectBgMode(mode: BgReplaceMode) {
-    if (mode == BgReplaceMode.KEEP_ORIGINAL) {
-      updateState(recordUndo = true) { it.copy(bgRemoved = false, bgMode = mode) }
-      return
-    }
-    if (foregroundMask == null) {
-      runAiBgRemoval(mode)
-    } else {
-      updateState(recordUndo = true) { it.copy(bgRemoved = true, bgMode = mode) }
     }
   }
 
@@ -278,7 +339,7 @@ class PhotoEditorViewModel(application: Application) : AndroidViewModel(applicat
       _saveState.value = PhotoSaveState.Saving
       try {
         val state = _editState.value
-        val usePng = state.bgRemoved && state.bgMode == BgReplaceMode.TRANSPARENT
+        val usePng = state.isTransparentCutout
         val rendered = processor.renderBitmap(src, foregroundMask, state, includeOverlayText = true)
         val saved = processor.savePhotoToGallery(rendered, usePng = usePng)
         val draftUri = processor.savePrivateDraftImage(
@@ -316,7 +377,7 @@ class PhotoEditorViewModel(application: Application) : AndroidViewModel(applicat
       _isLoading.value = true
       try {
         val state = _editState.value
-        val usePng = state.bgRemoved && state.bgMode == BgReplaceMode.TRANSPARENT
+        val usePng = state.isTransparentCutout
         val rendered = processor.renderBitmap(src, foregroundMask, state, includeOverlayText = true)
         val newVideoId = UUID.randomUUID().toString()
         val mediaUri = processor.savePrivateDraftImage(
@@ -327,10 +388,7 @@ class PhotoEditorViewModel(application: Application) : AndroidViewModel(applicat
         )
         rendered.recycle()
 
-        val videoProject = repository.createBlankProject(
-          title = "${project.title} Video",
-          isPhotoProject = false,
-        )
+        val settings = com.example.editor.data.StudioSettingsStore(getApplication()).load()
         val clip = TimelineClip(
           kind = ClipKind.IMAGE,
           label = project.title,
@@ -338,9 +396,15 @@ class PhotoEditorViewModel(application: Application) : AndroidViewModel(applicat
           sourceDurationMs = 300_000L,
           trimStartMs = 0L,
           trimEndMs = 5_000L,
+          sourceHasAudio = false,
         )
-        val populated = videoProject.copy(
+        val populated = TimelineProject(
           id = newVideoId,
+          title = "${project.title} Video",
+          isPhotoProject = false,
+          aspectRatio = settings.defaultRatio,
+          resolution = settings.defaultResolution,
+          fps = settings.defaultFps,
           coverUri = mediaUri,
           tracks = listOf(
             TimelineTrack(
@@ -351,7 +415,6 @@ class PhotoEditorViewModel(application: Application) : AndroidViewModel(applicat
             )
           ),
         )
-        repository.deleteProject(videoProject.id)
         repository.saveProject(populated)
         onReady(populated.id)
       } finally {
@@ -364,7 +427,7 @@ class PhotoEditorViewModel(application: Application) : AndroidViewModel(applicat
     val src = sourceBitmap ?: return
     renderJob?.cancel()
     renderJob = viewModelScope.launch {
-      delay(28L)
+      delay(25L)
       val rendered = processor.renderBitmap(src, foregroundMask, _editState.value, includeOverlayText = true)
       _previewImage.value = rendered.asImageBitmap()
     }
@@ -376,6 +439,7 @@ class PhotoEditorViewModel(application: Application) : AndroidViewModel(applicat
   }
 
   override fun onCleared() {
+    renderJob?.cancel()
     sourceBitmap?.recycle()
     sourceBitmap = null
     super.onCleared()

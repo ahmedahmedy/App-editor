@@ -80,6 +80,7 @@ class ProjectsViewModel(application: Application) : AndroidViewModel(application
             timelineStartMs = cursor,
             trimStartMs = 0L,
             trimEndMs = duration,
+            sourceHasAudio = meta.isVideo && meta.isAudio,
           )
           cursor += clip.effectiveDurationMs
           clip

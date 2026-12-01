@@ -68,6 +68,11 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+  packaging {
+    jniLibs {
+      useLegacyPackaging = true
+    }
+  }
 }
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files
@@ -111,7 +116,7 @@ dependencies {
   implementation(libs.androidx.media3.effect)
   implementation(libs.androidx.media3.common)
   implementation(libs.androidx.media3.ui)
-  implementation(libs.mlkit.segmentation.selfie)
+  // implementation(libs.mlkit.segmentation.selfie)
   implementation(libs.androidx.exifinterface)
   // implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)

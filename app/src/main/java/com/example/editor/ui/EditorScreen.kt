@@ -134,6 +134,12 @@ fun EditorScreen(
     }
   }
 
+  val launchSafely: (() -> Unit) -> Unit = { block ->
+    runCatching(block).onFailure {
+      Toast.makeText(context, "No media picker available on this device", Toast.LENGTH_SHORT).show()
+    }
+  }
+
   LaunchedEffect(projectId) {
     viewModel.loadProject(projectId)
   }
@@ -161,7 +167,9 @@ fun EditorScreen(
           } else {
             ActivityResultContracts.PickVisualMedia.ImageAndVideo
           }
-          visualPicker.launch(PickVisualMediaRequest(mediaType))
+          launchSafely {
+            visualPicker.launch(PickVisualMediaRequest(mediaType))
+          }
         }
       }
     }
@@ -292,10 +300,14 @@ fun EditorScreen(
       },
       onPickVisualMedia = {
         pendingOverlayPick = false
-        visualPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+        launchSafely {
+          visualPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+        }
       },
       onPickAudioMedia = {
-        audioPicker.launch(arrayOf("audio/*"))
+        launchSafely {
+          audioPicker.launch(arrayOf("audio/*"))
+        }
       },
       onCreateColorCanvas = { activeSheet = EditorSheet.COLOR_CANVAS },
       modifier = Modifier
@@ -456,14 +468,20 @@ fun EditorScreen(
         },
         onAddMainClip = {
           pendingOverlayPick = false
-          visualPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+          launchSafely {
+            visualPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+          }
         },
         onAddOverlayTrack = {
           pendingOverlayPick = true
-          visualPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+          launchSafely {
+            visualPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+          }
         },
         onAddAudioTrack = {
-          audioPicker.launch(arrayOf("audio/*"))
+          launchSafely {
+            audioPicker.launch(arrayOf("audio/*"))
+          }
         },
         onAddText = { activeSheet = EditorSheet.TEXT_EDITOR },
         onAddSticker = { activeSheet = EditorSheet.STICKER_PICKER },
@@ -486,16 +504,20 @@ fun EditorScreen(
                 viewModel.splitSelectedOrPlayheadClip()
               } else {
                 pendingOverlayPick = false
-                visualPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                launchSafely {
+                  visualPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                }
               }
             }
             ToolCategory.RATIO -> activeSheet = EditorSheet.RATIO
             ToolCategory.OVERLAY -> {
               pendingOverlayPick = true
-              visualPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+              launchSafely {
+                visualPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+              }
             }
             ToolCategory.EFFECT -> activeSheet = EditorSheet.EFFECT_PICKER
-            ToolCategory.AUDIO -> audioPicker.launch(arrayOf("audio/*"))
+            ToolCategory.AUDIO -> launchSafely { audioPicker.launch(arrayOf("audio/*")) }
             ToolCategory.SUBTITLE -> activeSheet = EditorSheet.TEXT_EDITOR
             ToolCategory.STICKER -> activeSheet = EditorSheet.STICKER_PICKER
           }

@@ -3,11 +3,15 @@ package com.example.editor.media
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -21,16 +25,12 @@ import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.AudioProcessor
-import androidx.media3.common.audio.ChannelMixingAudioProcessor
-import androidx.media3.common.audio.ChannelMixingMatrix
+import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
-import androidx.media3.effect.RgbFilter
-import androidx.media3.effect.RgbMatrix
-import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.effect.StaticOverlaySettings
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
@@ -54,10 +54,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 @OptIn(UnstableApi::class)
 class VideoExportManager(private val context: Context) {
@@ -97,7 +101,6 @@ class VideoExportManager(private val context: Context) {
         )
       }
 
-      // Force audio track on mainSequence when main clips mix silent images/muted clips with audio clips
       val hasAnyAudioInMain = mainEditedItems.any { !it.removeAudio }
       val mainSeqBuilder = EditedMediaItemSequence.withAudioAndVideoFrom(mainEditedItems).buildUpon()
       if (hasAnyAudioInMain) {
@@ -106,7 +109,7 @@ class VideoExportManager(private val context: Context) {
       val mainSequence = mainSeqBuilder.build()
       val sequences = mutableListOf(mainSequence)
 
-      // Add unmuted audio tracks with gap alignment for timelineStartMs offsets
+      // Add unmuted audio tracks with gap alignment for timelineStartMs offsets + FadeVolumeAudioProcessor
       val audioTracks = project.tracks.filter { it.type == TrackType.AUDIO && !it.isMuted }
       audioTracks.forEach { track ->
         val validAudioClips = track.clips
@@ -135,7 +138,7 @@ class VideoExportManager(private val context: Context) {
             val itemBuilder = EditedMediaItem.Builder(mediaItem)
               .setRemoveVideo(true)
               .setDurationUs((safeEnd - safeStart).coerceAtLeast(100L) * 1_000L)
-              .setEffects(createAudioEffects(audioClip.volume))
+              .setEffects(createAudioEffects(audioClip))
             if (abs(audioClip.speed - 1.0f) > 0.02f) {
               itemBuilder.setSpeed(ConstantSpeedProvider(audioClip.speed))
             }
@@ -146,7 +149,7 @@ class VideoExportManager(private val context: Context) {
         }
       }
 
-      // Global Presentation + Dynamic Text & Sticker OverlayEffect
+      // Global Presentation + Dynamic Overlay (PiP Video/Image, Text, Sticker, Effect)
       val globalVideoEffects = mutableListOf<Effect>(
         Presentation.createForWidthAndHeight(
           outWidth,
@@ -157,12 +160,17 @@ class VideoExportManager(private val context: Context) {
 
       val overlayClips = project.tracks
         .filter {
-          (it.type == TrackType.TEXT || it.type == TrackType.STICKER || it.type == TrackType.EFFECT) && it.isVisible
+          (it.type == TrackType.OVERLAY_VIDEO ||
+            it.type == TrackType.TEXT ||
+            it.type == TrackType.STICKER ||
+            it.type == TrackType.EFFECT) && it.isVisible
         }
         .flatMap { it.clips }
 
+      val overlayAssets = OverlayRenderResources(context)
+
       if (overlayClips.isNotEmpty()) {
-        val dynamicOverlay = createDynamicOverlayEffect(overlayClips, outWidth, outHeight)
+        val dynamicOverlay = createDynamicOverlayEffect(overlayClips, outWidth, outHeight, overlayAssets)
         globalVideoEffects.add(OverlayEffect(listOf(dynamicOverlay)))
       }
 
@@ -184,6 +192,7 @@ class VideoExportManager(private val context: Context) {
           object : Transformer.Listener {
             override fun onCompleted(composition: Composition, exportResult: ExportResult) {
               stopProgressPolling()
+              overlayAssets.release()
               ioScope.launch {
                 val publishedUri = publishExportedMp4(tempOutFile, fileName)
                 withContext(Dispatchers.Main) {
@@ -202,6 +211,7 @@ class VideoExportManager(private val context: Context) {
               exportException: ExportException,
             ) {
               stopProgressPolling()
+              overlayAssets.release()
               tempOutFile.delete()
               _exportState.value = ExportState.Failed(
                 exportException.localizedMessage ?: "Hardware export failed (${exportException.errorCodeName})."
@@ -284,53 +294,16 @@ class VideoExportManager(private val context: Context) {
         .build()
     }
 
-    val videoEffects = mutableListOf<Effect>()
-    if (clip.rotationDegrees != 0f || clip.flipHorizontal) {
-      val builder = ScaleAndRotateTransformation.Builder()
-        .setRotationDegrees(-clip.rotationDegrees)
-      if (clip.flipHorizontal) {
-        builder.setScale(-1f, 1f)
-      }
-      videoEffects.add(builder.build())
-    }
-    when (clip.filterPreset) {
-      VideoFilterPreset.BW_MONO -> videoEffects.add(RgbFilter.createGrayscaleFilter())
-      VideoFilterPreset.WARM_FILM -> videoEffects.add(
-        RgbMatrix { _, _ ->
-          floatArrayOf(
-            1.12f, 0f, 0f, 0f,
-            0f, 1.03f, 0f, 0f,
-            0f, 0f, 0.86f, 0f,
-            0.03f, 0.01f, 0f, 1f,
-          )
-        }
-      )
-      VideoFilterPreset.COOL_NOIR -> videoEffects.add(
-        RgbMatrix { _, _ ->
-          floatArrayOf(
-            0.88f, 0f, 0f, 0f,
-            0f, 0.98f, 0f, 0f,
-            0f, 0f, 1.16f, 0f,
-            0f, 0f, 0.03f, 1f,
-          )
-        }
-      )
-      VideoFilterPreset.VIVID -> videoEffects.add(
-        RgbMatrix { _, _ ->
-          floatArrayOf(
-            1.14f, 0f, 0f, 0f,
-            0f, 1.12f, 0f, 0f,
-            0f, 0f, 1.14f, 0f,
-            -0.05f, -0.05f, -0.05f, 1f,
-          )
-        }
-      )
-      else -> Unit
-    }
+    val videoEffects = VideoEffectFactory.buildClipEffects(
+      clip = clip,
+      timestampsAreZeroBased = true,
+      includeCropAndTransform = true,
+      includeAnimations = true,
+    )
 
     val removeAudio = clip.kind == ClipKind.IMAGE || !clip.sourceHasAudio || trackMuted || clip.isMuted || clip.volume <= 0.01f
     val audioProcessors = if (!removeAudio) {
-      createAudioEffects(clip.volume).audioProcessors
+      createAudioEffects(clip).audioProcessors
     } else {
       emptyList()
     }
@@ -380,6 +353,7 @@ class VideoExportManager(private val context: Context) {
     clips: List<TimelineClip>,
     width: Int,
     height: Int,
+    assets: OverlayRenderResources,
   ): BitmapOverlay {
     val emptyBitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
     var cachedKey = ""
@@ -391,14 +365,24 @@ class VideoExportManager(private val context: Context) {
         val ms = presentationTimeUs / 1_000L
         val active = clips.filter { ms >= it.timelineStartMs && ms < it.timelineEndMs }
         if (active.isEmpty()) return emptyBitmap
-        val key = active.joinToString("|") { it.id }
+        val quantMs = (ms / 33L) * 33L
+        val hasDynamicItem = active.any {
+          it.kind == ClipKind.VIDEO ||
+            it.hasAnimations ||
+            (it.kind == ClipKind.EFFECT && it.filterPreset == VideoFilterPreset.FLASH_LIGHT)
+        }
+        val key = if (hasDynamicItem) {
+          "${active.joinToString("|") { it.id }}@$quantMs"
+        } else {
+          active.joinToString("|") { it.id }
+        }
         if (key == cachedKey) return cachedBitmap
 
         val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val scaleFactor = width / 360f
         active.forEach { clip ->
-          drawOverlayClip(canvas, clip, width, height, scaleFactor)
+          drawOverlayClip(canvas, clip, ms, width, height, scaleFactor, assets)
         }
         cachedKey = key
         cachedBitmap = bmp
@@ -412,13 +396,19 @@ class VideoExportManager(private val context: Context) {
   private fun drawOverlayClip(
     canvas: Canvas,
     clip: TimelineClip,
+    timelineMs: Long,
     width: Int,
     height: Int,
     scaleFactor: Float,
+    assets: OverlayRenderResources,
   ) {
     if (clip.kind == ClipKind.EFFECT) {
       val tint = when (clip.filterPreset) {
-        VideoFilterPreset.FLASH_LIGHT -> Color.argb(95, 255, 255, 255)
+        VideoFilterPreset.FLASH_LIGHT -> {
+          val elapsed = (timelineMs - clip.timelineStartMs).coerceAtLeast(0L)
+          val alphaF = (0.48f - ((elapsed % 450L) / 450f) * 0.45f).coerceIn(0f, 0.5f)
+          Color.argb((alphaF * 255).toInt(), 255, 255, 255)
+        }
         VideoFilterPreset.WARM_FILM -> Color.argb(44, 255, 138, 61)
         VideoFilterPreset.COOL_NOIR -> Color.argb(44, 41, 98, 255)
         VideoFilterPreset.CINEMA_GLOW -> Color.argb(38, 255, 213, 79)
@@ -430,42 +420,93 @@ class VideoExportManager(private val context: Context) {
       }
       return
     }
-    val cx = (0.5f + clip.offsetX) * width
-    val cy = (0.5f + clip.offsetY) * height
+
+    val elapsed = (timelineMs - clip.timelineStartMs).coerceAtLeast(0L)
+    val anim = ClipAnimationEvaluator.evaluateAtClipTime(clip, elapsed)
+    val totalAlpha = (clip.opacity * anim.alpha).coerceIn(0f, 1f)
+    if (totalAlpha <= 0.01f) return
+
+    val cx = (0.5f + clip.offsetX + anim.offsetXDelta) * width
+    val cy = (0.5f + clip.offsetY + anim.offsetYDelta) * height
+
+    if (clip.kind == ClipKind.IMAGE || clip.kind == ClipKind.VIDEO) {
+      val rawBmp = if (clip.kind == ClipKind.IMAGE) {
+        assets.getOverlayImage(clip)
+      } else {
+        val srcTimeMs = clip.trimStartMs + (elapsed * clip.speed).toLong()
+        assets.getOverlayVideoFrame(clip, srcTimeMs)
+      } ?: return
+
+      val pipW = width * (clip.scale * anim.scaleX).coerceIn(0.15f, 1.5f)
+      val aspect = rawBmp.width.toFloat() / rawBmp.height.coerceAtLeast(1).toFloat()
+      val pipH = (pipW / aspect).coerceAtLeast(8f)
+
+      val srcRect = Rect(
+        (clip.cropLeft * rawBmp.width).roundToInt().coerceIn(0, rawBmp.width - 1),
+        (clip.cropTop * rawBmp.height).roundToInt().coerceIn(0, rawBmp.height - 1),
+        (clip.cropRight * rawBmp.width).roundToInt().coerceIn(1, rawBmp.width),
+        (clip.cropBottom * rawBmp.height).roundToInt().coerceIn(1, rawBmp.height),
+      )
+
+      canvas.save()
+      canvas.translate(cx, cy)
+      canvas.rotate(clip.rotationDegrees + anim.rotationDelta)
+      canvas.scale(if (clip.flipHorizontal) -1f else 1f, if (clip.flipVertical) -1f else 1f)
+      val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        alpha = (totalAlpha * 255).toInt().coerceIn(0, 255)
+      }
+      val dst = RectF(-pipW / 2f, -pipH / 2f, pipW / 2f, pipH / 2f)
+      canvas.drawBitmap(rawBmp, srcRect, dst, paint)
+      canvas.restore()
+      return
+    }
+
+    canvas.save()
+    canvas.translate(cx, cy)
+    canvas.rotate(clip.rotationDegrees + anim.rotationDelta)
+    canvas.scale(anim.scaleX, anim.scaleY)
+
     if (clip.kind == ClipKind.TEXT && clip.textContent.isNotBlank()) {
       val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = clip.textColorHex.toInt()
+        color = applyAlpha(clip.textColorHex.toInt(), totalAlpha)
         textSize = clip.textFontSizeSp * scaleFactor * clip.scale * 0.72f
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
       }
       val textWidth = textPaint.measureText(clip.textContent)
       val fm = textPaint.fontMetrics
-      val baselineY = cy - (fm.ascent + fm.descent) / 2f
+      val baselineY = -(fm.ascent + fm.descent) / 2f
       val padH = 12f * scaleFactor
       val padV = 6f * scaleFactor
       if (Color.alpha(clip.textBgHex.toInt()) > 0) {
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-          color = clip.textBgHex.toInt()
+          color = applyAlpha(clip.textBgHex.toInt(), totalAlpha)
         }
         val rect = RectF(
-          cx - textWidth / 2f - padH,
+          -textWidth / 2f - padH,
           baselineY + fm.ascent - padV,
-          cx + textWidth / 2f + padH,
+          textWidth / 2f + padH,
           baselineY + fm.descent + padV,
         )
         canvas.drawRoundRect(rect, 10f * scaleFactor, 10f * scaleFactor, bgPaint)
       }
-      canvas.drawText(clip.textContent, cx, baselineY, textPaint)
+      canvas.drawText(clip.textContent, 0f, baselineY, textPaint)
     } else if (clip.kind == ClipKind.STICKER && clip.stickerKey.isNotBlank()) {
       val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = 36f * scaleFactor * clip.scale
         textAlign = Paint.Align.CENTER
+        alpha = (totalAlpha * 255).toInt().coerceIn(0, 255)
       }
       val fm = paint.fontMetrics
-      val baselineY = cy - (fm.ascent + fm.descent) / 2f
-      canvas.drawText(clip.stickerKey, cx, baselineY, paint)
+      val baselineY = -(fm.ascent + fm.descent) / 2f
+      canvas.drawText(clip.stickerKey, 0f, baselineY, paint)
     }
+    canvas.restore()
+  }
+
+  private fun applyAlpha(colorInt: Int, alphaScale: Float): Int {
+    val a = (Color.alpha(colorInt) * alphaScale).roundToInt().coerceIn(0, 255)
+    return (a shl 24) or (colorInt and 0x00FFFFFF)
   }
 
   private fun publishExportedMp4(tempFile: File, fileName: String): Uri? {
@@ -499,6 +540,74 @@ class VideoExportManager(private val context: Context) {
   }
 }
 
+private class OverlayRenderResources(private val context: Context) {
+  private val imageCache = mutableMapOf<String, Bitmap>()
+  private val retrievers = mutableMapOf<String, MediaMetadataRetriever>()
+
+  fun getOverlayImage(clip: TimelineClip): Bitmap? {
+    val uriStr = clip.mediaUri ?: return null
+    val key = "${clip.id}:${clip.chromaKeyEnabled}:${clip.chromaKeyColorHex}:${clip.chromaKeySensitivity}:${clip.chromaKeySmoothness}"
+    imageCache[key]?.let { return it }
+
+    val decoded = runCatching {
+      val uri = Uri.parse(uriStr)
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+      var sample = 1
+      while (bounds.outWidth / sample > 960 || bounds.outHeight / sample > 960) sample *= 2
+      val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+      context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+    }.getOrNull() ?: return null
+
+    val processed = if (clip.chromaKeyEnabled) {
+      applyChromaKeyToBitmap(decoded, clip.chromaKeyColorHex, clip.chromaKeySensitivity, clip.chromaKeySmoothness).also {
+        if (it != decoded) decoded.recycle()
+      }
+    } else {
+      decoded
+    }
+    imageCache[key] = processed
+    return processed
+  }
+
+  fun getOverlayVideoFrame(clip: TimelineClip, sourceMs: Long): Bitmap? {
+    val uriStr = clip.mediaUri ?: return null
+    val retriever = retrievers.getOrPut(uriStr) {
+      MediaMetadataRetriever().apply {
+        val uri = Uri.parse(uriStr)
+        if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+          setDataSource(uri.path)
+        } else {
+          setDataSource(context, uri)
+        }
+      }
+    }
+    val raw = runCatching {
+      val timeUs = sourceMs.coerceAtLeast(0L) * 1_000L
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+        retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 640, 640)
+      } else {
+        retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+      }
+    }.getOrNull() ?: return null
+
+    return if (clip.chromaKeyEnabled) {
+      applyChromaKeyToBitmap(raw, clip.chromaKeyColorHex, clip.chromaKeySensitivity, clip.chromaKeySmoothness).also {
+        if (it != raw) raw.recycle()
+      }
+    } else {
+      raw
+    }
+  }
+
+  fun release() {
+    imageCache.values.forEach { runCatching { it.recycle() } }
+    imageCache.clear()
+    retrievers.values.forEach { runCatching { it.release() } }
+    retrievers.clear()
+  }
+}
+
 @OptIn(UnstableApi::class)
 private class ConstantSpeedProvider(speed: Float) : SpeedProvider {
   private val clampedSpeed = speed.coerceIn(0.25f, 4.0f)
@@ -509,18 +618,71 @@ private class ConstantSpeedProvider(speed: Float) : SpeedProvider {
 }
 
 @OptIn(UnstableApi::class)
-private fun createAudioEffects(volume: Float): androidx.media3.transformer.Effects {
-  val clamped = volume.coerceIn(0f, 2f)
-  if (abs(clamped - 1f) < 0.02f) {
+private fun createAudioEffects(clip: TimelineClip): androidx.media3.transformer.Effects {
+  val vol = clip.volume.coerceIn(0f, 2f)
+  val needsGain = abs(vol - 1f) >= 0.02f || clip.fadeInMs > 0L || clip.fadeOutMs > 0L
+  if (!needsGain) {
     return androidx.media3.transformer.Effects(emptyList(), emptyList())
   }
-  val processor = ChannelMixingAudioProcessor().apply {
-    putChannelMixingMatrix(
-      ChannelMixingMatrix(2, 2, floatArrayOf(clamped, 0f, 0f, clamped))
-    )
-    putChannelMixingMatrix(
-      ChannelMixingMatrix(1, 1, floatArrayOf(clamped))
-    )
-  }
+  val processor = FadeVolumeAudioProcessor(
+    baseGain = vol,
+    clipDurationMs = clip.sourceSpanMs.coerceAtLeast(100L),
+    fadeInMs = clip.fadeInMs.coerceAtLeast(0L),
+    fadeOutMs = clip.fadeOutMs.coerceAtLeast(0L),
+  )
   return androidx.media3.transformer.Effects(listOf<AudioProcessor>(processor), emptyList())
+}
+
+@OptIn(UnstableApi::class)
+private class FadeVolumeAudioProcessor(
+  private val baseGain: Float,
+  private val clipDurationMs: Long,
+  private val fadeInMs: Long,
+  private val fadeOutMs: Long,
+) : BaseAudioProcessor() {
+
+  private var processedFrames = 0L
+
+  override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+    if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) {
+      throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
+    }
+    return inputAudioFormat
+  }
+
+  override fun onFlush(streamMetadata: AudioProcessor.StreamMetadata) {
+    processedFrames = 0L
+  }
+
+  override fun queueInput(inputBuffer: ByteBuffer) {
+    val remaining = inputBuffer.remaining()
+    if (remaining == 0) return
+
+    val out = replaceOutputBuffer(remaining).order(ByteOrder.LITTLE_ENDIAN)
+    val inLe = inputBuffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+    val channels = inputAudioFormat.channelCount.coerceAtLeast(1)
+    val sampleRate = inputAudioFormat.sampleRate.coerceAtLeast(8000)
+
+    while (inLe.remaining() >= channels * 2) {
+      val timeMs = (processedFrames * 1000L) / sampleRate
+      val remainingMs = (clipDurationMs - timeMs).coerceAtLeast(0L)
+      var fade = 1f
+      if (fadeInMs > 0L && timeMs < fadeInMs) {
+        fade = min(fade, timeMs.toFloat() / fadeInMs.toFloat())
+      }
+      if (fadeOutMs > 0L && remainingMs < fadeOutMs) {
+        fade = min(fade, remainingMs.toFloat() / fadeOutMs.toFloat())
+      }
+      val gain = (baseGain * fade).coerceIn(0f, 2f)
+
+      for (c in 0 until channels) {
+        val sample = inLe.short
+        val scaled = (sample * gain).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+        out.putShort(scaled.toShort())
+      }
+      processedFrames++
+    }
+    inputBuffer.position(inputBuffer.limit())
+    out.flip()
+  }
 }

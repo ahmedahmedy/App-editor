@@ -123,4 +123,102 @@ class TimelineOperationsTest {
     assertEquals(mainClips[1].id, sel.clipId)
     assertTrue(mainClips[0].trimEndMs == mainClips[1].trimStartMs)
   }
+
+  @Test
+  fun clipAnimationEvaluator_computesInOutAndComboTransforms() {
+    val clip = TimelineClip(
+      kind = ClipKind.VIDEO,
+      label = "Animated",
+      timelineStartMs = 0L,
+      trimStartMs = 0L,
+      trimEndMs = 4_000L,
+      animIn = com.example.editor.model.ClipAnimationType.FADE,
+      animInDurationMs = 1_000L,
+      animOut = com.example.editor.model.ClipAnimationType.ZOOM_OUT,
+      animOutDurationMs = 1_000L,
+      animCombo = com.example.editor.model.ClipAnimationType.PULSE,
+    )
+    val startEval = com.example.editor.media.ClipAnimationEvaluator.evaluateAtClipTime(clip, clipElapsedMs = 0L)
+    assertEquals(0f, startEval.alpha, 0.01f)
+
+    val midEval = com.example.editor.media.ClipAnimationEvaluator.evaluateAtClipTime(clip, clipElapsedMs = 2_000L)
+    assertEquals(1f, midEval.alpha, 0.01f)
+
+    val endEval = com.example.editor.media.ClipAnimationEvaluator.evaluateAtClipTime(clip, clipElapsedMs = 3_950L)
+    assertTrue(endEval.scaleX < 0.7f)
+  }
+
+  @Test
+  fun timelineClip_visualEnhancementFlagsAndAllToolbarSectionsCovered() {
+    val base = TimelineClip(kind = ClipKind.VIDEO, label = "Plain")
+    assertTrue(!base.hasCrop)
+    assertTrue(!base.hasColorAdjustments)
+    assertTrue(!base.hasVisualEnhancements)
+    assertTrue(!base.hasAnimations)
+
+    val edited = base.copy(
+      cropLeft = 0.1f,
+      exposure = 0.25f,
+      glitchAmount = 0.4f,
+      animIn = com.example.editor.model.ClipAnimationType.SLIDE_UP,
+    )
+    assertTrue(edited.hasCrop)
+    assertTrue(edited.hasColorAdjustments)
+    assertTrue(edited.hasVisualEnhancements)
+    assertTrue(edited.hasAnimations)
+
+    val sections = com.example.editor.model.EditorTool.entries.map { it.section }.toSet()
+    assertEquals(com.example.editor.model.ToolbarSection.entries.toSet(), sections)
+    assertEquals(31, com.example.editor.model.EditorTool.entries.size)
+  }
+
+  @Test
+  fun photoAndAudioClip_splitAndTrimBehavior() {
+    val photo = TimelineClip(
+      id = "img1",
+      kind = ClipKind.IMAGE,
+      label = "CoverPhoto",
+      mediaUri = "file:///photo.jpg",
+      sourceDurationMs = 300_000L,
+      timelineStartMs = 0L,
+      trimStartMs = 0L,
+      trimEndMs = 5_000L,
+    )
+    val audio = TimelineClip(
+      id = "song1",
+      kind = ClipKind.AUDIO,
+      label = "ThemeSong",
+      mediaUri = "file:///song.mp3",
+      sourceDurationMs = 12_000L,
+      timelineStartMs = 0L,
+      trimStartMs = 0L,
+      trimEndMs = 6_000L,
+    )
+    val project = TimelineProject(
+      id = "p_img_aud",
+      fps = 30,
+      tracks = listOf(
+        TimelineTrack(id = "overlay1", type = TrackType.OVERLAY_VIDEO, name = "Overlay 1", clips = listOf(photo)),
+        TimelineTrack(id = "audio1", type = TrackType.AUDIO, name = "Audio 1", clips = listOf(audio)),
+      ),
+    )
+
+    // Split overlay photo at 2.0s
+    val splitPhoto = TimelineOperations.splitClipAt(project, "overlay1", "img1", 2_000L)
+    assertNotNull(splitPhoto)
+    val (pAfterPhotoSplit, photoSel) = splitPhoto!!
+    assertEquals(2, pAfterPhotoSplit.tracks[0].clips.size)
+    assertEquals(2_000L, pAfterPhotoSplit.tracks[0].clips[0].effectiveDurationMs)
+    assertEquals(3_000L, pAfterPhotoSplit.tracks[0].clips[1].effectiveDurationMs)
+    assertEquals(pAfterPhotoSplit.tracks[0].clips[1].id, photoSel.clipId)
+
+    // Split audio song at 3.0s
+    val splitAudio = TimelineOperations.splitClipAt(pAfterPhotoSplit, "audio1", "song1", 3_000L)
+    assertNotNull(splitAudio)
+    val (pAfterAudioSplit, audioSel) = splitAudio!!
+    assertEquals(2, pAfterAudioSplit.tracks[1].clips.size)
+    assertEquals(3_000L, pAfterAudioSplit.tracks[1].clips[0].effectiveDurationMs)
+    assertEquals(3_000L, pAfterAudioSplit.tracks[1].clips[1].effectiveDurationMs)
+    assertEquals(pAfterAudioSplit.tracks[1].clips[1].id, audioSel.clipId)
+  }
 }

@@ -1,6 +1,7 @@
 package com.example.editor.model
 
 import java.util.UUID
+import kotlin.math.abs
 import kotlin.math.roundToLong
 
 enum class AspectRatioOption(
@@ -51,6 +52,32 @@ enum class VideoFilterPreset(val displayName: String) {
   VHS_RETRO("Retro Tape"),
 }
 
+enum class FxStyle(val displayName: String) {
+  NONE("None"),
+  FLASH("Flash"),
+  RETRO_VHS("Retro VHS"),
+  CINEMA_GLOW("Cinema Glow"),
+  NEON_EDGE("Neon Edge"),
+  DREAM_HAZE("Dream Haze"),
+  PRISM_SHIFT("Prism Shift"),
+  FILM_GRAIN("Film Grain"),
+}
+
+enum class ClipAnimationType(val displayName: String) {
+  NONE("None"),
+  FADE("Fade"),
+  SLIDE_UP("Slide Up"),
+  SLIDE_DOWN("Slide Down"),
+  SLIDE_LEFT("Slide Left"),
+  SLIDE_RIGHT("Slide Right"),
+  ZOOM_IN("Zoom In"),
+  ZOOM_OUT("Zoom Out"),
+  PULSE("Pulse"),
+  BOUNCE("Bounce"),
+  SHAKE("Shake"),
+  SPIN("Spin"),
+}
+
 enum class TransitionType(val displayName: String) {
   NONE("Cut"),
   DISSOLVE("Dissolve"),
@@ -68,11 +95,61 @@ enum class ToolCategory(val label: String) {
   STICKER("Sticker"),
 }
 
+enum class ToolbarSection(val label: String) {
+  BASIC("Basic"),
+  FILTERS_FX("Filters & FX"),
+  GRAPHICS("Text & GFX"),
+  AUDIO("Audio"),
+}
+
+enum class EditorTool(val label: String, val section: ToolbarSection) {
+  // Basic Editing
+  SPLIT("Split", ToolbarSection.BASIC),
+  DELETE("Delete", ToolbarSection.BASIC),
+  COPY("Copy", ToolbarSection.BASIC),
+  TRIM("Trim", ToolbarSection.BASIC),
+  CROP("Crop", ToolbarSection.BASIC),
+  ROTATE("Rotate", ToolbarSection.BASIC),
+  FLIP("Flip", ToolbarSection.BASIC),
+  REPLACE("Replace", ToolbarSection.BASIC),
+  REVERSE("Reverse", ToolbarSection.BASIC),
+  FREEZE("Freeze", ToolbarSection.BASIC),
+  SPEED("Speed", ToolbarSection.BASIC),
+  VOLUME("Volume", ToolbarSection.BASIC),
+  RATIO("Ratio", ToolbarSection.BASIC),
+
+  // Filters & Effects
+  FILTERS("Filters", ToolbarSection.FILTERS_FX),
+  ADJUST("Adjust", ToolbarSection.FILTERS_FX),
+  FX("FX", ToolbarSection.FILTERS_FX),
+  BLUR("Blur", ToolbarSection.FILTERS_FX),
+  GLITCH("Glitch", ToolbarSection.FILTERS_FX),
+  VIGNETTE("Vignette", ToolbarSection.FILTERS_FX),
+  SHARPEN("Sharpen", ToolbarSection.FILTERS_FX),
+
+  // Text & Graphics
+  TEXT("Text", ToolbarSection.GRAPHICS),
+  STICKERS("Stickers", ToolbarSection.GRAPHICS),
+  OVERLAY("Overlay", ToolbarSection.GRAPHICS),
+  ANIMATION("Animation", ToolbarSection.GRAPHICS),
+  CHROMA_KEY("Chroma Key", ToolbarSection.GRAPHICS),
+
+  // Audio Editing
+  MUSIC("Music", ToolbarSection.AUDIO),
+  SOUND_FX("Sound FX", ToolbarSection.AUDIO),
+  VOICEOVER("Voiceover", ToolbarSection.AUDIO),
+  EXTRACT_AUDIO("Extract", ToolbarSection.AUDIO),
+  FADE("Fade", ToolbarSection.AUDIO),
+  AUDIO_SYNC("Sync", ToolbarSection.AUDIO),
+}
+
 data class TimelineClip(
   val id: String = UUID.randomUUID().toString(),
   val kind: ClipKind,
   val label: String,
   val mediaUri: String? = null,
+  val originalMediaUri: String? = null,
+  val isReversed: Boolean = false,
   val sourceDurationMs: Long = 5_000L,
   val timelineStartMs: Long = 0L,
   val trimStartMs: Long = 0L,
@@ -82,11 +159,38 @@ data class TimelineClip(
   val isMuted: Boolean = false,
   val rotationDegrees: Float = 0f,
   val flipHorizontal: Boolean = false,
+  val flipVertical: Boolean = false,
+  val cropLeft: Float = 0f,
+  val cropTop: Float = 0f,
+  val cropRight: Float = 1f,
+  val cropBottom: Float = 1f,
   val opacity: Float = 1.0f,
   val scale: Float = 1.0f,
   val offsetX: Float = 0f,
   val offsetY: Float = 0f,
   val filterPreset: VideoFilterPreset = VideoFilterPreset.NONE,
+  val brightness: Float = 0f,
+  val contrast: Float = 0f,
+  val saturation: Float = 0f,
+  val exposure: Float = 0f,
+  val temperature: Float = 0f,
+  val highlights: Float = 0f,
+  val shadows: Float = 0f,
+  val blurAmount: Float = 0f,
+  val glitchAmount: Float = 0f,
+  val vignetteAmount: Float = 0f,
+  val sharpenAmount: Float = 0f,
+  val fxStyle: FxStyle = FxStyle.NONE,
+  val fxIntensity: Float = 0.7f,
+  val animIn: ClipAnimationType = ClipAnimationType.NONE,
+  val animInDurationMs: Long = 500L,
+  val animOut: ClipAnimationType = ClipAnimationType.NONE,
+  val animOutDurationMs: Long = 500L,
+  val animCombo: ClipAnimationType = ClipAnimationType.NONE,
+  val chromaKeyEnabled: Boolean = false,
+  val chromaKeyColorHex: Long = 0xFF00CC44,
+  val chromaKeySensitivity: Float = 0.28f,
+  val chromaKeySmoothness: Float = 0.12f,
   val textContent: String = "",
   val textColorHex: Long = 0xFFFFFFFF,
   val textBgHex: Long = 0x99090A0F,
@@ -108,6 +212,32 @@ data class TimelineClip(
 
   val isResizableBeyondSource: Boolean
     get() = kind == ClipKind.IMAGE || kind == ClipKind.TEXT || kind == ClipKind.STICKER || kind == ClipKind.EFFECT
+
+  val hasCrop: Boolean
+    get() = cropLeft > 0.005f || cropTop > 0.005f || cropRight < 0.995f || cropBottom < 0.995f
+
+  val hasColorAdjustments: Boolean
+    get() = abs(brightness) > 0.01f ||
+      abs(contrast) > 0.01f ||
+      abs(saturation) > 0.01f ||
+      abs(exposure) > 0.01f ||
+      abs(temperature) > 0.01f ||
+      abs(highlights) > 0.01f ||
+      abs(shadows) > 0.01f
+
+  val hasVisualEnhancements: Boolean
+    get() = hasColorAdjustments ||
+      blurAmount > 0.02f ||
+      glitchAmount > 0.02f ||
+      vignetteAmount > 0.02f ||
+      sharpenAmount > 0.02f ||
+      fxStyle != FxStyle.NONE ||
+      chromaKeyEnabled
+
+  val hasAnimations: Boolean
+    get() = animIn != ClipAnimationType.NONE ||
+      animOut != ClipAnimationType.NONE ||
+      animCombo != ClipAnimationType.NONE
 }
 
 data class TimelineTrack(

@@ -11,17 +11,14 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.effect.RgbFilter
-import androidx.media3.effect.RgbMatrix
-import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import com.example.editor.model.ClipKind
 import com.example.editor.model.TimelineClip
 import com.example.editor.model.TimelineProject
 import com.example.editor.model.TrackType
-import com.example.editor.model.VideoFilterPreset
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -49,7 +46,14 @@ class PlaybackEngine(
   private var activeMainClipId: String? = null
   private var lastMainEffectsKey: String? = null
   private var activeOverlayClipId: String? = null
+  private var lastOverlayEffectsKey: String? = null
+  private var activeMainUri: String? = null
+  private var activeOverlayUri: String? = null
   private val activeAudioClipIds = mutableMapOf<String, String?>()
+
+  private var isScrubbing = false
+  private var effectsDebounceJob: Job? = null
+  private var lastClipSwitchRealtimeMs = 0L
 
   private val _playheadMs = MutableStateFlow(0L)
   val playheadMs: StateFlow<Long> = _playheadMs.asStateFlow()
@@ -59,6 +63,12 @@ class PlaybackEngine(
 
   private val _playbackError = MutableStateFlow<String?>(null)
   val playbackError: StateFlow<String?> = _playbackError.asStateFlow()
+
+  private val _mainVideoAspectRatio = MutableStateFlow<Float?>(null)
+  val mainVideoAspectRatio: StateFlow<Float?> = _mainVideoAspectRatio.asStateFlow()
+
+  private val _overlayVideoAspectRatio = MutableStateFlow<Float?>(null)
+  val overlayVideoAspectRatio: StateFlow<Float?> = _overlayVideoAspectRatio.asStateFlow()
 
   private val _activeMainImageClip = MutableStateFlow<TimelineClip?>(null)
   val activeMainImageClip: StateFlow<TimelineClip?> = _activeMainImageClip.asStateFlow()
@@ -90,6 +100,7 @@ class PlaybackEngine(
 
   fun attachOverlayTexture(textureView: TextureView) {
     if (overlayTextureView === textureView) return
+    textureView.isOpaque = false
     overlayTextureView = textureView
     ensureOverlayPlayer().setVideoTextureView(textureView)
   }
@@ -105,6 +116,20 @@ class PlaybackEngine(
     _playbackError.value = null
   }
 
+  fun beginScrubbing() {
+    if (_isPlaying.value) pause()
+    isScrubbing = true
+    mainPlayer?.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+    overlayPlayer?.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+  }
+
+  fun endScrubbing() {
+    if (!isScrubbing) return
+    isScrubbing = false
+    mainPlayer?.setSeekParameters(SeekParameters.EXACT)
+    syncAllTracksToPlayhead(_playheadMs.value, forceSeek = true)
+  }
+
   fun updateProject(project: TimelineProject, forceReloadMedia: Boolean = false) {
     currentProject = project
     val clamped = _playheadMs.value.coerceIn(0L, project.totalDurationMs.coerceAtLeast(0L))
@@ -113,8 +138,11 @@ class PlaybackEngine(
     }
     if (forceReloadMedia) {
       activeMainClipId = null
+      activeMainUri = null
       lastMainEffectsKey = null
       activeOverlayClipId = null
+      activeOverlayUri = null
+      lastOverlayEffectsKey = null
       activeAudioClipIds.clear()
     }
     val validAudioTrackIds = project.tracks.filter { it.type == TrackType.AUDIO }.map { it.id }.toSet()
@@ -135,6 +163,7 @@ class PlaybackEngine(
 
   fun stepFrame(deltaFrames: Int) {
     pause()
+    isScrubbing = false
     mainPlayer?.setSeekParameters(SeekParameters.EXACT)
     val frameMs = currentProject.frameDurationMs
     seekTo(_playheadMs.value + deltaFrames * frameMs)
@@ -147,13 +176,16 @@ class PlaybackEngine(
   fun play() {
     val total = currentProject.totalDurationMs
     if (total <= 0L) return
-    if (_playheadMs.value >= total - 20L) {
+    isScrubbing = false
+    if (_playheadMs.value >= total - 25L) {
       _playheadMs.value = 0L
     }
     _playbackError.value = null
     mainPlayer?.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+    overlayPlayer?.setSeekParameters(SeekParameters.CLOSEST_SYNC)
     _isPlaying.value = true
     lastTickRealtimeMs = android.os.SystemClock.elapsedRealtime()
+    lastClipSwitchRealtimeMs = lastTickRealtimeMs
     syncAllTracksToPlayhead(_playheadMs.value, forceSeek = true)
     startTicker()
   }
@@ -173,7 +205,7 @@ class PlaybackEngine(
     tickerJob = scope.launch {
       while (isActive && _isPlaying.value) {
         val now = android.os.SystemClock.elapsedRealtime()
-        val delta = (now - lastTickRealtimeMs).coerceIn(0L, 60L)
+        val delta = (now - lastTickRealtimeMs).coerceIn(0L, 48L)
         lastTickRealtimeMs = now
 
         val total = currentProject.totalDurationMs
@@ -185,20 +217,23 @@ class PlaybackEngine(
         val currentMainVideo = _activeMainVideoClip.value
         val player = mainPlayer
         val nextMs = if (currentMainVideo != null && player != null) {
-          if (player.playbackState == Player.STATE_BUFFERING) {
-            // Wait for decoder to produce frame rather than drifting ahead
-            _playheadMs.value
-          } else if (player.isPlaying) {
-            val playerPos = player.currentPosition.coerceAtLeast(0L)
-            val mappedTimelineMs = currentMainVideo.timelineStartMs +
-              ((playerPos - currentMainVideo.trimStartMs) / currentMainVideo.speed).roundToLong()
-            if (abs(mappedTimelineMs - _playheadMs.value) < 350L) {
-              mappedTimelineMs.coerceAtLeast(_playheadMs.value)
-            } else {
-              _playheadMs.value + delta
+          when {
+            player.playbackState == Player.STATE_BUFFERING -> {
+              // Wait smoothly while decoder prepares a new clip boundary
+              _playheadMs.value
             }
-          } else {
-            _playheadMs.value + delta
+            player.isPlaying && player.playbackState == Player.STATE_READY -> {
+              val playerPos = player.currentPosition.coerceAtLeast(currentMainVideo.trimStartMs)
+              val mappedTimelineMs = currentMainVideo.timelineStartMs +
+                ((playerPos - currentMainVideo.trimStartMs) / currentMainVideo.speed).roundToLong()
+              // Trust player audio/video clock when close; avoid backward jumps or stale position jumps
+              if (now - lastClipSwitchRealtimeMs > 250L && abs(mappedTimelineMs - _playheadMs.value) < 400L) {
+                maxOf(_playheadMs.value, mappedTimelineMs)
+              } else {
+                _playheadMs.value + delta
+              }
+            }
+            else -> _playheadMs.value + delta
           }
         } else {
           _playheadMs.value + delta
@@ -254,28 +289,47 @@ class PlaybackEngine(
     val targetSourceMs = (activeClip.trimStartMs + ((timelineMs - activeClip.timelineStartMs) * activeClip.speed).roundToLong())
       .coerceIn(activeClip.trimStartMs, activeClip.trimEndMs)
 
-    val effectKey = "${activeClip.id}:${activeClip.rotationDegrees}:${activeClip.flipHorizontal}:${activeClip.filterPreset}"
+    val effectKey = buildEffectsKey(activeClip)
+    val uriChanged = activeMainUri != uriStr
+    val clipChanged = activeMainClipId != activeClip.id
+    val effectsChanged = lastMainEffectsKey != effectKey
 
-    if (activeMainClipId != activeClip.id) {
+    if (uriChanged) {
+      effectsDebounceJob?.cancel()
       activeMainClipId = activeClip.id
+      activeMainUri = uriStr
       lastMainEffectsKey = effectKey
+      lastClipSwitchRealtimeMs = android.os.SystemClock.elapsedRealtime()
       player.setMediaItem(MediaItem.fromUri(Uri.parse(uriStr)))
-      val fx = buildPreviewEffects(activeClip)
-      player.setVideoEffects(fx)
+      player.setVideoEffects(buildMainPreviewEffects(activeClip))
       player.prepare()
       player.seekTo(targetSourceMs)
-    } else {
-      val effectsChanged = lastMainEffectsKey != effectKey
+    } else if (clipChanged) {
+      activeMainClipId = activeClip.id
+      lastClipSwitchRealtimeMs = android.os.SystemClock.elapsedRealtime()
       if (effectsChanged) {
         lastMainEffectsKey = effectKey
-        player.setVideoEffects(buildPreviewEffects(activeClip))
+        player.setVideoEffects(buildMainPreviewEffects(activeClip))
       }
-      if (forceSeek || effectsChanged || (player.playbackState != Player.STATE_BUFFERING && abs(player.currentPosition - targetSourceMs) > 220L)) {
+      // Seamless continuation at split points if player is already within 180ms of targetSourceMs!
+      if (forceSeek || effectsChanged || abs(player.currentPosition - targetSourceMs) > 180L) {
+        player.seekTo(targetSourceMs)
+      }
+    } else if (effectsChanged) {
+      lastMainEffectsKey = effectKey
+      scheduleLiveEffectsUpdate(player, activeClip, targetSourceMs)
+    } else if (forceSeek) {
+      if (abs(player.currentPosition - targetSourceMs) > 25L || player.playbackState == Player.STATE_ENDED) {
         player.seekTo(targetSourceMs)
       }
     }
 
-    val effectiveVol = if (mainTrack?.isMuted == true || activeClip.isMuted) 0f else activeClip.volume.coerceIn(0f, 1f)
+    val fadeFactor = computeAudioFadeFactor(activeClip, timelineMs)
+    val effectiveVol = if (mainTrack?.isMuted == true || activeClip.isMuted) {
+      0f
+    } else {
+      (activeClip.volume * fadeFactor).coerceIn(0f, 1f)
+    }
     if (abs(player.volume - effectiveVol) > 0.01f) {
       player.volume = effectiveVol
     }
@@ -288,6 +342,23 @@ class PlaybackEngine(
       if (!player.isPlaying) player.play()
     } else {
       if (player.isPlaying) player.pause()
+    }
+  }
+
+  private fun scheduleLiveEffectsUpdate(
+    player: ExoPlayer,
+    clip: TimelineClip,
+    targetSourceMs: Long,
+  ) {
+    effectsDebounceJob?.cancel()
+    effectsDebounceJob = scope.launch {
+      // Short debounce avoids tearing down Media3 VideoFrameProcessor 60x/sec during slider drags
+      delay(if (_isPlaying.value) 40L else 70L)
+      if (activeMainClipId != clip.id) return@launch
+      player.setVideoEffects(buildMainPreviewEffects(clip))
+      if (!_isPlaying.value) {
+        player.seekTo(targetSourceMs)
+      }
     }
   }
 
@@ -319,16 +390,36 @@ class PlaybackEngine(
     val targetSourceMs = (clip.trimStartMs + ((timelineMs - clip.timelineStartMs) * clip.speed).roundToLong())
       .coerceIn(clip.trimStartMs, clip.trimEndMs)
 
-    if (activeOverlayClipId != clip.id) {
+    val effectKey = buildEffectsKey(clip)
+    val uriChanged = activeOverlayUri != uriStr
+    val clipChanged = activeOverlayClipId != clip.id
+    val effectsChanged = lastOverlayEffectsKey != effectKey
+
+    if (uriChanged) {
       activeOverlayClipId = clip.id
+      activeOverlayUri = uriStr
+      lastOverlayEffectsKey = effectKey
       player.setMediaItem(MediaItem.fromUri(Uri.parse(uriStr)))
+      player.setVideoEffects(buildOverlayPreviewEffects(clip))
       player.prepare()
       player.seekTo(targetSourceMs)
-    } else if (forceSeek || (player.playbackState != Player.STATE_BUFFERING && abs(player.currentPosition - targetSourceMs) > 220L)) {
-      player.seekTo(targetSourceMs)
+    } else if (clipChanged || effectsChanged) {
+      activeOverlayClipId = clip.id
+      if (effectsChanged) {
+        lastOverlayEffectsKey = effectKey
+        player.setVideoEffects(buildOverlayPreviewEffects(clip))
+      }
+      if (forceSeek || effectsChanged || abs(player.currentPosition - targetSourceMs) > 220L) {
+        player.seekTo(targetSourceMs)
+      }
+    } else if (forceSeek) {
+      if (abs(player.currentPosition - targetSourceMs) > 35L) {
+        player.seekTo(targetSourceMs)
+      }
     }
 
-    player.volume = if (track.isMuted || clip.isMuted) 0f else clip.volume.coerceIn(0f, 1f)
+    val fadeFactor = computeAudioFadeFactor(clip, timelineMs)
+    player.volume = if (track.isMuted || clip.isMuted) 0f else (clip.volume * fadeFactor).coerceIn(0f, 1f)
     val targetSpeed = clip.speed.coerceIn(0.25f, 4.0f)
     if (abs(player.playbackParameters.speed - targetSpeed) > 0.01f) {
       player.playbackParameters = PlaybackParameters(targetSpeed)
@@ -351,6 +442,7 @@ class PlaybackEngine(
 
       if (activeClip == null || activeClip.mediaUri.isNullOrBlank()) {
         if (player.isPlaying) player.pause()
+        activeAudioClipIds.remove(track.id)
         return@forEach
       }
 
@@ -362,13 +454,20 @@ class PlaybackEngine(
         player.setMediaItem(MediaItem.fromUri(Uri.parse(activeClip.mediaUri)))
         player.prepare()
         player.seekTo(targetSourceMs)
-      } else if (forceSeek || (player.playbackState != Player.STATE_BUFFERING && abs(player.currentPosition - targetSourceMs) > 220L)) {
+      } else if (forceSeek && abs(player.currentPosition - targetSourceMs) > 50L) {
+        player.seekTo(targetSourceMs)
+      } else if (_isPlaying.value && player.playbackState == Player.STATE_READY &&
+        abs(player.currentPosition - targetSourceMs) > 750L
+      ) {
+        // Resync audio only on major drift (>750ms) so audio never stutters during normal playback
         player.seekTo(targetSourceMs)
       }
 
       val fadeFactor = computeAudioFadeFactor(activeClip, timelineMs)
       val vol = if (track.isMuted || activeClip.isMuted) 0f else (activeClip.volume * fadeFactor).coerceIn(0f, 1f)
-      player.volume = vol
+      if (abs(player.volume - vol) > 0.01f) {
+        player.volume = vol
+      }
       val targetSpeed = activeClip.speed.coerceIn(0.25f, 4.0f)
       if (abs(player.playbackParameters.speed - targetSpeed) > 0.01f) {
         player.playbackParameters = PlaybackParameters(targetSpeed)
@@ -395,52 +494,31 @@ class PlaybackEngine(
     return factor.coerceIn(0f, 1f)
   }
 
-  private fun buildPreviewEffects(clip: TimelineClip): List<Effect> {
-    val effects = mutableListOf<Effect>()
-    if (clip.rotationDegrees != 0f || clip.flipHorizontal) {
-      val builder = ScaleAndRotateTransformation.Builder()
-        .setRotationDegrees(-clip.rotationDegrees)
-      if (clip.flipHorizontal) {
-        builder.setScale(-1f, 1f)
-      }
-      effects.add(builder.build())
-    }
-    when (clip.filterPreset) {
-      VideoFilterPreset.BW_MONO -> effects.add(RgbFilter.createGrayscaleFilter())
-      VideoFilterPreset.WARM_FILM -> effects.add(
-        RgbMatrix { _, _ ->
-          floatArrayOf(
-            1.12f, 0f, 0f, 0f,
-            0f, 1.03f, 0f, 0f,
-            0f, 0f, 0.86f, 0f,
-            0.03f, 0.01f, 0f, 1f,
-          )
-        }
-      )
-      VideoFilterPreset.COOL_NOIR -> effects.add(
-        RgbMatrix { _, _ ->
-          floatArrayOf(
-            0.88f, 0f, 0f, 0f,
-            0f, 0.98f, 0f, 0f,
-            0f, 0f, 1.16f, 0f,
-            0f, 0f, 0.03f, 1f,
-          )
-        }
-      )
-      VideoFilterPreset.VIVID -> effects.add(
-        RgbMatrix { _, _ ->
-          floatArrayOf(
-            1.14f, 0f, 0f, 0f,
-            0f, 1.12f, 0f, 0f,
-            0f, 0f, 1.14f, 0f,
-            -0.05f, -0.05f, -0.05f, 1f,
-          )
-        }
-      )
-      else -> Unit
-    }
-    return effects
-  }
+  private fun buildEffectsKey(clip: TimelineClip): String =
+    "${clip.id}:${clip.rotationDegrees}:${clip.flipHorizontal}:${clip.flipVertical}:" +
+      "${clip.cropLeft}:${clip.cropTop}:${clip.cropRight}:${clip.cropBottom}:" +
+      "${clip.filterPreset}:${clip.brightness}:${clip.contrast}:${clip.saturation}:" +
+      "${clip.exposure}:${clip.temperature}:${clip.highlights}:${clip.shadows}:" +
+      "${clip.blurAmount}:${clip.glitchAmount}:${clip.vignetteAmount}:${clip.sharpenAmount}:" +
+      "${clip.fxStyle}:${clip.fxIntensity}:${clip.animIn}:${clip.animInDurationMs}:" +
+      "${clip.animOut}:${clip.animOutDurationMs}:${clip.animCombo}:" +
+      "${clip.chromaKeyEnabled}:${clip.chromaKeyColorHex}:${clip.chromaKeySensitivity}:${clip.chromaKeySmoothness}:${clip.opacity}"
+
+  private fun buildMainPreviewEffects(clip: TimelineClip): List<Effect> =
+    VideoEffectFactory.buildClipEffects(
+      clip = clip,
+      timestampsAreZeroBased = false,
+      includeCropAndTransform = true,
+      includeAnimations = true,
+    )
+
+  private fun buildOverlayPreviewEffects(clip: TimelineClip): List<Effect> =
+    VideoEffectFactory.buildClipEffects(
+      clip = clip,
+      timestampsAreZeroBased = false,
+      includeCropAndTransform = true,
+      includeAnimations = false,
+    )
 
   private fun ensureMainPlayer(): ExoPlayer {
     return mainPlayer ?: ExoPlayer.Builder(context)
@@ -456,6 +534,15 @@ class PlaybackEngine(
       .apply {
         repeatMode = Player.REPEAT_MODE_OFF
         addListener(object : Player.Listener {
+          override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (videoSize.width > 0 && videoSize.height > 0) {
+              val ratio = (videoSize.width.toFloat() * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
+              if (ratio > 0.05f && ratio < 20f) {
+                _mainVideoAspectRatio.value = ratio
+              }
+            }
+          }
+
           override fun onPlayerError(error: PlaybackException) {
             _playbackError.value = error.localizedMessage ?: "Video playback error"
             pause()
@@ -472,6 +559,16 @@ class PlaybackEngine(
       .build()
       .apply {
         repeatMode = Player.REPEAT_MODE_OFF
+        addListener(object : Player.Listener {
+          override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (videoSize.width > 0 && videoSize.height > 0) {
+              val ratio = (videoSize.width.toFloat() * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
+              if (ratio > 0.05f && ratio < 20f) {
+                _overlayVideoAspectRatio.value = ratio
+              }
+            }
+          }
+        })
         overlayTextureView?.let { setVideoTextureView(it) }
       }
       .also { overlayPlayer = it }
@@ -487,6 +584,7 @@ class PlaybackEngine(
   }
 
   fun release() {
+    effectsDebounceJob?.cancel()
     pause()
     mainPlayer?.release()
     mainPlayer = null

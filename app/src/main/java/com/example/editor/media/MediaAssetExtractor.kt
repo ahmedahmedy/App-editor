@@ -135,6 +135,19 @@ class MediaAssetExtractor(private val context: Context) {
     }
   }
 
+  suspend fun findPeakTimestampMs(
+    uriString: String,
+    trimStartMs: Long,
+    trimEndMs: Long,
+  ): Long = withContext(frameDispatcher) {
+    val peaks = getAudioWaveform(uriString, bucketCount = 72)
+    if (peaks.isEmpty()) return@withContext trimStartMs
+    val spanMs = (trimEndMs - trimStartMs).coerceAtLeast(100L)
+    val maxIdx = peaks.indices.maxByOrNull { peaks[it] } ?: 0
+    val frac = maxIdx.toFloat() / peaks.size.coerceAtLeast(1).toFloat()
+    trimStartMs + (spanMs * frac).toLong()
+  }
+
   suspend fun createColorCanvasAsset(
     projectId: String,
     topColor: Int,
@@ -253,13 +266,36 @@ class MediaAssetExtractor(private val context: Context) {
         5_000_000L
       }
       val mime = format.getString(MediaFormat.KEY_MIME)!!
+      val amplitudes = FloatArray(bucketCount)
+      val stepUs = (durationUs / bucketCount.coerceAtLeast(1)).coerceAtLeast(1_000L)
+
+      if (mime.equals("audio/raw", ignoreCase = true)) {
+        val rawBuf = java.nio.ByteBuffer.allocate(16 * 1024)
+        for (bucket in 0 until bucketCount) {
+          extractor.seekTo(bucket * stepUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+          rawBuf.clear()
+          val size = extractor.readSampleData(rawBuf, 0)
+          var peak = 0.08f
+          if (size > 1) {
+            rawBuf.position(0)
+            rawBuf.limit(size)
+            val shorts = rawBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            while (shorts.hasRemaining()) {
+              val s = abs(shorts.get().toInt()) / 32768f
+              if (s > peak) peak = s
+            }
+          }
+          amplitudes[bucket] = peak.coerceIn(0.08f, 1.0f)
+        }
+        val maxPeak = amplitudes.maxOrNull()?.coerceAtLeast(0.15f) ?: 1f
+        return amplitudes.map { (it / maxPeak).coerceIn(0.1f, 1.0f) }
+      }
+
       codec = MediaCodec.createDecoderByType(mime)
       codec.configure(format, null, null, 0)
       codec.start()
 
       val bufferInfo = MediaCodec.BufferInfo()
-      val amplitudes = FloatArray(bucketCount)
-      val stepUs = (durationUs / bucketCount.coerceAtLeast(1)).coerceAtLeast(1_000L)
 
       for (bucket in 0 until bucketCount) {
         val targetUs = bucket * stepUs

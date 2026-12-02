@@ -682,33 +682,53 @@ private fun EmptyPreviewWelcomeCard(
   }
 }
 
-private fun colorFilterForClip(clip: TimelineClip): ColorFilter? {
-  val matrix = ColorMatrix()
+internal fun colorFilterForPreset(
+  preset: VideoFilterPreset,
+  intensity: Float = 1f,
+): ColorFilter? {
+  if (preset == VideoFilterPreset.NONE || intensity <= 0.01f) return null
+  val matrix = buildFilterGradeColorMatrix(preset, intensity)
+  return ColorFilter.colorMatrix(matrix)
+}
 
-  when (clip.filterPreset) {
-    VideoFilterPreset.BW_MONO -> matrix.setToSaturation(0f)
-    VideoFilterPreset.VIVID -> matrix.setToSaturation(1.35f)
-    VideoFilterPreset.WARM_FILM -> matrix.timesAssign(
-      ColorMatrix(
-        floatArrayOf(
-          1.12f, 0f, 0f, 0f, 10f,
-          0f, 1.02f, 0f, 0f, 4f,
-          0f, 0f, 0.88f, 0f, -6f,
-          0f, 0f, 0f, 1f, 0f,
-        )
+private fun buildFilterGradeColorMatrix(
+  preset: VideoFilterPreset,
+  intensity: Float,
+): ColorMatrix {
+  val spec = preset.gradeSpec()
+  val t = intensity.coerceIn(0f, 1f)
+  val sat = 1f + (spec.saturationScale - 1f) * t
+  val rS = 1f + (spec.rScale - 1f) * t
+  val gS = 1f + (spec.gScale - 1f) * t
+  val bS = 1f + (spec.bScale - 1f) * t
+  val c = (1f + spec.contrastDelta * t).coerceIn(0.25f, 2.2f)
+  val rShift = (spec.rShift * 255f * t)
+  val gShift = (spec.gShift * 255f * t)
+  val bShift = (spec.bShift * 255f * t)
+  val bright = (spec.brightnessDelta * 255f * t) + (1f - c) * 128f
+
+  val mat = ColorMatrix().apply { setToSaturation(sat) }
+  mat.timesAssign(
+    ColorMatrix(
+      floatArrayOf(
+        rS * c, 0f, 0f, 0f, rShift * c + bright,
+        0f, gS * c, 0f, 0f, gShift * c + bright,
+        0f, 0f, bS * c, 0f, bShift * c + bright,
+        0f, 0f, 0f, 1f, 0f,
       )
     )
-    VideoFilterPreset.COOL_NOIR -> matrix.timesAssign(
-      ColorMatrix(
-        floatArrayOf(
-          0.9f, 0f, 0f, 0f, -4f,
-          0f, 0.98f, 0f, 0f, 2f,
-          0f, 0f, 1.15f, 0f, 12f,
-          0f, 0f, 0f, 1f, 0f,
-        )
-      )
-    )
-    else -> Unit
+  )
+  return mat
+}
+
+private fun colorFilterForClip(clip: TimelineClip): ColorFilter? {
+  val isIdentity = (clip.filterPreset == VideoFilterPreset.NONE || clip.filterIntensity <= 0.01f) &&
+    !clip.hasColorAdjustments
+  if (isIdentity) return null
+
+  val matrix = ColorMatrix()
+  if (clip.filterPreset != VideoFilterPreset.NONE && clip.filterIntensity > 0.01f) {
+    matrix.timesAssign(buildFilterGradeColorMatrix(clip.filterPreset, clip.filterIntensity))
   }
 
   if (abs(clip.saturation) > 0.01f) {
@@ -734,6 +754,5 @@ private fun colorFilterForClip(clip: TimelineClip): ColorFilter? {
     )
   }
 
-  val isIdentity = clip.filterPreset == VideoFilterPreset.NONE && !clip.hasColorAdjustments
-  return if (isIdentity) null else ColorFilter.colorMatrix(matrix)
+  return ColorFilter.colorMatrix(matrix)
 }

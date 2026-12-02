@@ -497,7 +497,7 @@ class PlaybackEngine(
   private fun buildEffectsKey(clip: TimelineClip): String =
     "${clip.id}:${clip.rotationDegrees}:${clip.flipHorizontal}:${clip.flipVertical}:" +
       "${clip.cropLeft}:${clip.cropTop}:${clip.cropRight}:${clip.cropBottom}:" +
-      "${clip.filterPreset}:${clip.brightness}:${clip.contrast}:${clip.saturation}:" +
+      "${clip.filterPreset}:${clip.filterIntensity}:${clip.brightness}:${clip.contrast}:${clip.saturation}:" +
       "${clip.exposure}:${clip.temperature}:${clip.highlights}:${clip.shadows}:" +
       "${clip.blurAmount}:${clip.glitchAmount}:${clip.vignetteAmount}:${clip.sharpenAmount}:" +
       "${clip.fxStyle}:${clip.fxIntensity}:${clip.animIn}:${clip.animInDurationMs}:" +

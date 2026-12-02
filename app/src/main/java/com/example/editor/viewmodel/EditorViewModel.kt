@@ -172,6 +172,22 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     _activePanelTool.value = null
   }
 
+  fun cancelPanelTool() {
+    val snap = gestureSnapshot
+    gestureSnapshot = null
+    if (snap != null && snap != _project.value) {
+      applyProjectState(snap, recordUndo = false, forceReload = false)
+    }
+    _activePanelTool.value = null
+  }
+
+  fun switchFilterStudioTab(tool: EditorTool) {
+    if (gestureSnapshot == null) {
+      beginGestureEdit()
+    }
+    _activePanelTool.value = tool
+  }
+
   fun toggleMultiSelectMode() {
     val next = !_multiSelectMode.value
     _multiSelectMode.value = next
@@ -1275,6 +1291,42 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
       else track.copy(clips = track.clips.map { clip -> if (clip.id in ids) transform(clip) else clip })
     }
     applyProjectState(current.copy(tracks = updatedTracks), recordUndo = recordUndo, forceReload = forceReload)
+  }
+
+  fun applyFilterAndAdjustToAllMainClips(includeAdjustments: Boolean) {
+    val sourceClip = selectedClip() ?: _project.value.mainTrack?.clips?.firstOrNull() ?: return
+    val current = _project.value
+    val updatedTracks = current.tracks.map { track ->
+      if (track.type != TrackType.MAIN_VIDEO) {
+        track
+      } else {
+        track.copy(
+          clips = track.clips.map { c ->
+            if (c.kind == ClipKind.VIDEO || c.kind == ClipKind.IMAGE) {
+              var next = c.copy(
+                filterPreset = sourceClip.filterPreset,
+                filterIntensity = sourceClip.filterIntensity,
+              )
+              if (includeAdjustments) {
+                next = next.copy(
+                  brightness = sourceClip.brightness,
+                  contrast = sourceClip.contrast,
+                  saturation = sourceClip.saturation,
+                  exposure = sourceClip.exposure,
+                  temperature = sourceClip.temperature,
+                  highlights = sourceClip.highlights,
+                  shadows = sourceClip.shadows,
+                  vignetteAmount = sourceClip.vignetteAmount,
+                  sharpenAmount = sourceClip.sharpenAmount,
+                )
+              }
+              next
+            } else c
+          }
+        )
+      }
+    }
+    applyProjectState(current.copy(tracks = updatedTracks), recordUndo = true, forceReload = false)
   }
 
   fun toggleTrackMute(trackId: String) {

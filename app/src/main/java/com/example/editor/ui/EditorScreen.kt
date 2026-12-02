@@ -209,9 +209,13 @@ fun EditorScreen(
     }
   }
 
+  val isFilterStudioOpen = !isFullscreen &&
+    (activePanelTool == EditorTool.FILTERS || activePanelTool == EditorTool.ADJUST)
+
   BackHandler {
     when {
       isFullscreen -> viewModel.toggleFullscreen()
+      isFilterStudioOpen -> viewModel.cancelPanelTool()
       activePanelTool != null -> viewModel.closePanelTool()
       selection != null || multiSelectMode -> viewModel.clearSelection()
       else -> {
@@ -392,6 +396,7 @@ fun EditorScreen(
           .weight(
             when {
               isFullscreen -> 1f
+              isFilterStudioOpen -> 0.54f
               activePanelTool != null -> 0.44f
               else -> 0.49f
             }
@@ -399,26 +404,27 @@ fun EditorScreen(
           .fillMaxWidth(),
       )
 
-      // VN-style Transport Control Strip (Timecode left | |< ▶ >| center | Snap Undo Redo right)
-      Row(
-        modifier = Modifier
-          .fillMaxWidth()
-          .background(VnTransportBg)
-          .padding(horizontal = 12.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-      ) {
-        val timeText = if (pxPerSec >= 200f) {
-          "${formatPreciseTimecode(playheadMs, project.fps)} / ${formatTimecode(project.totalDurationMs)}"
-        } else {
-          "${formatTimecode(playheadMs)} / ${formatTimecode(project.totalDurationMs)}"
-        }
-        Text(
-          text = timeText,
-          style = TimecodeTextStyle.copy(fontSize = 11.sp),
-          color = InkSecondary,
-          modifier = Modifier.testTag("transport_timecode"),
-        )
+      if (!isFilterStudioOpen) {
+        // VN-style Transport Control Strip (Timecode left | |< ▶ >| center | Snap Undo Redo right)
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .background(VnTransportBg)
+            .padding(horizontal = 12.dp, vertical = 2.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          val timeText = if (pxPerSec >= 200f) {
+            "${formatPreciseTimecode(playheadMs, project.fps)} / ${formatTimecode(project.totalDurationMs)}"
+          } else {
+            "${formatTimecode(playheadMs)} / ${formatTimecode(project.totalDurationMs)}"
+          }
+          Text(
+            text = timeText,
+            style = TimecodeTextStyle.copy(fontSize = 11.sp),
+            color = InkSecondary,
+            modifier = Modifier.testTag("transport_timecode"),
+          )
 
         Row(
           verticalAlignment = Alignment.CenterVertically,
@@ -511,9 +517,32 @@ fun EditorScreen(
             )
           }
         }
+        }
       }
 
-      if (!isFullscreen) {
+      if (isFilterStudioOpen) {
+        val targetClip = selectedClip ?: activeMainVideoClip ?: activeMainImageClip
+        VnFilterStudioPanel(
+          initialTab = activePanelTool ?: EditorTool.FILTERS,
+          clip = targetClip,
+          playheadMs = playheadMs,
+          assetExtractor = viewModel.assetExtractor,
+          onSwitchTab = { tabTool -> viewModel.switchFilterStudioTab(tabTool) },
+          onUpdateClip = { undo, transform ->
+            viewModel.updateSelectedClip(recordUndo = undo, forceReload = false, transform = transform)
+          },
+          onCancel = { viewModel.cancelPanelTool() },
+          onApplyToAll = { includeAdjust ->
+            viewModel.applyFilterAndAdjustToAllMainClips(includeAdjust)
+            viewModel.closePanelTool()
+            Toast.makeText(context, "Applied to all clips", Toast.LENGTH_SHORT).show()
+          },
+          onDone = { viewModel.closePanelTool() },
+          modifier = Modifier
+            .weight(0.46f)
+            .fillMaxWidth(),
+        )
+      } else if (!isFullscreen) {
         // Multi-Track Interactive Timeline
         MultiTrackTimeline(
           project = project,

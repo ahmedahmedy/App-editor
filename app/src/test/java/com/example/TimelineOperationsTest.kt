@@ -221,4 +221,16 @@ class TimelineOperationsTest {
     assertEquals(3_000L, pAfterAudioSplit.tracks[1].clips[1].effectiveDurationMs)
     assertEquals(pAfterAudioSplit.tracks[1].clips[1].id, audioSel.clipId)
   }
+
+  @Test
+  fun filterCategoriesAndIntensity_areConsistent() {
+    val clip = TimelineClip(kind = ClipKind.VIDEO, label = "Sample")
+    assertEquals(1.0f, clip.filterIntensity, 0.001f)
+    val aesthetic = com.example.editor.model.VideoFilterPreset.entries.filter {
+      it.category == com.example.editor.model.FilterCategory.AESTHETIC
+    }
+    assertTrue(aesthetic.size >= 5)
+    val grade = com.example.editor.model.VideoFilterPreset.A1.gradeSpec()
+    assertTrue(grade.rScale > 1f)
+  }
 }

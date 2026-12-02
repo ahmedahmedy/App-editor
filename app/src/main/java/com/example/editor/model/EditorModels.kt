@@ -41,15 +41,93 @@ enum class ClipKind {
   EFFECT,
 }
 
-enum class VideoFilterPreset(val displayName: String) {
-  NONE("Original"),
+enum class FilterCategory(val label: String) {
+  FAVORITES("Favorites"),
+  ORIGINAL("Original"),
+  AESTHETIC("Aesthetic"),
+  CREATE("Create"),
   VIVID("Vivid"),
-  WARM_FILM("Warm Film"),
-  COOL_NOIR("Cool Noir"),
-  BW_MONO("B&W Mono"),
-  FLASH_LIGHT("Flash Light"),
-  CINEMA_GLOW("Cinema Glow"),
-  VHS_RETRO("Retro Tape"),
+  ESSENCE("Essence"),
+  FILM("Film"),
+}
+
+data class FilterGradeSpec(
+  val rScale: Float = 1f,
+  val gScale: Float = 1f,
+  val bScale: Float = 1f,
+  val rShift: Float = 0f,
+  val gShift: Float = 0f,
+  val bShift: Float = 0f,
+  val contrastDelta: Float = 0f,
+  val saturationScale: Float = 1f,
+  val brightnessDelta: Float = 0f,
+)
+
+enum class VideoFilterPreset(
+  val displayName: String,
+  val category: FilterCategory,
+) {
+  NONE("Original", FilterCategory.ORIGINAL),
+
+  // Aesthetic
+  A1("A1", FilterCategory.AESTHETIC),
+  A2("A2", FilterCategory.AESTHETIC),
+  A3("A3", FilterCategory.AESTHETIC),
+  A4("A4", FilterCategory.AESTHETIC),
+  A5("A5", FilterCategory.AESTHETIC),
+
+  // Create
+  C1("C1", FilterCategory.CREATE),
+  C2("C2", FilterCategory.CREATE),
+  C3("C3", FilterCategory.CREATE),
+  C4("C4", FilterCategory.CREATE),
+
+  // Vivid
+  VIVID("Vivid", FilterCategory.VIVID),
+  V1("V1", FilterCategory.VIVID),
+  V2("V2", FilterCategory.VIVID),
+  V3("V3", FilterCategory.VIVID),
+
+  // Essence
+  E1("E1", FilterCategory.ESSENCE),
+  E2("E2", FilterCategory.ESSENCE),
+  E3("E3", FilterCategory.ESSENCE),
+  E4("E4", FilterCategory.ESSENCE),
+
+  // Film & Classic
+  WARM_FILM("Warm Film", FilterCategory.FILM),
+  COOL_NOIR("Cool Noir", FilterCategory.FILM),
+  CINEMA_GLOW("Cinema Glow", FilterCategory.FILM),
+  VHS_RETRO("Retro Tape", FilterCategory.FILM),
+  FLASH_LIGHT("Flash Light", FilterCategory.FILM),
+  BW_MONO("B&W Mono", FilterCategory.FILM);
+
+  fun gradeSpec(): FilterGradeSpec = when (this) {
+    NONE -> FilterGradeSpec()
+    A1 -> FilterGradeSpec(rScale = 1.08f, gScale = 1.02f, bScale = 0.90f, rShift = 0.03f, gShift = 0.01f, contrastDelta = 0.08f, saturationScale = 0.92f)
+    A2 -> FilterGradeSpec(rScale = 0.96f, gScale = 1.02f, bScale = 1.08f, bShift = 0.03f, contrastDelta = 0.12f, saturationScale = 0.85f, brightnessDelta = -0.02f)
+    A3 -> FilterGradeSpec(rScale = 1.12f, gScale = 1.04f, bScale = 0.88f, rShift = 0.04f, gShift = 0.02f, contrastDelta = 0.06f, saturationScale = 1.14f, brightnessDelta = 0.03f)
+    A4 -> FilterGradeSpec(rScale = 1.04f, gScale = 0.96f, bScale = 1.10f, rShift = 0.02f, bShift = 0.03f, contrastDelta = 0.10f, saturationScale = 0.94f)
+    A5 -> FilterGradeSpec(rScale = 0.98f, gScale = 1.03f, bScale = 0.94f, gShift = 0.02f, contrastDelta = -0.06f, saturationScale = 0.78f, brightnessDelta = 0.04f)
+    C1 -> FilterGradeSpec(rScale = 1.06f, gScale = 1.08f, bScale = 0.92f, contrastDelta = 0.16f, saturationScale = 1.18f)
+    C2 -> FilterGradeSpec(rScale = 0.90f, gScale = 1.04f, bScale = 1.12f, bShift = 0.02f, contrastDelta = 0.18f, saturationScale = 1.10f)
+    C3 -> FilterGradeSpec(rScale = 1.14f, gScale = 0.98f, bScale = 0.86f, rShift = 0.04f, contrastDelta = 0.14f, saturationScale = 1.05f)
+    C4 -> FilterGradeSpec(rScale = 0.95f, gScale = 0.95f, bScale = 1.04f, contrastDelta = 0.22f, saturationScale = 0.72f, brightnessDelta = -0.04f)
+    VIVID -> FilterGradeSpec(rScale = 1.12f, gScale = 1.10f, bScale = 1.12f, contrastDelta = 0.12f, saturationScale = 1.38f)
+    V1 -> FilterGradeSpec(rScale = 1.14f, gScale = 1.08f, bScale = 1.02f, contrastDelta = 0.10f, saturationScale = 1.32f, brightnessDelta = 0.03f)
+    V2 -> FilterGradeSpec(rScale = 1.04f, gScale = 1.12f, bScale = 1.16f, contrastDelta = 0.14f, saturationScale = 1.28f)
+    V3 -> FilterGradeSpec(rScale = 1.18f, gScale = 1.05f, bScale = 0.94f, rShift = 0.02f, contrastDelta = 0.16f, saturationScale = 1.42f)
+    E1 -> FilterGradeSpec(rScale = 1.03f, gScale = 1.02f, bScale = 0.97f, contrastDelta = 0.05f, saturationScale = 1.05f, brightnessDelta = 0.04f)
+    E2 -> FilterGradeSpec(rScale = 0.97f, gScale = 1.00f, bScale = 1.05f, contrastDelta = 0.08f, saturationScale = 0.90f, brightnessDelta = 0.02f)
+    E3 -> FilterGradeSpec(rScale = 1.06f, gScale = 1.02f, bScale = 0.94f, rShift = 0.02f, gShift = 0.02f, contrastDelta = -0.04f, saturationScale = 0.88f, brightnessDelta = 0.03f)
+    E4 -> FilterGradeSpec(rScale = 1.00f, gScale = 1.00f, bScale = 1.00f, contrastDelta = 0.18f, saturationScale = 0.25f)
+    WARM_FILM -> FilterGradeSpec(rScale = 1.12f, gScale = 1.03f, bScale = 0.86f, rShift = 0.03f, gShift = 0.01f, saturationScale = 1.06f)
+    COOL_NOIR -> FilterGradeSpec(rScale = 0.88f, gScale = 0.98f, bScale = 1.16f, bShift = 0.03f, contrastDelta = 0.10f, saturationScale = 0.90f)
+    CINEMA_GLOW -> FilterGradeSpec(rScale = 1.06f, gScale = 1.02f, bScale = 0.92f, contrastDelta = 0.16f, saturationScale = 1.08f)
+    VHS_RETRO -> FilterGradeSpec(rScale = 1.08f, gScale = 0.96f, bScale = 1.05f, rShift = 0.02f, bShift = 0.02f, contrastDelta = -0.10f, saturationScale = 0.92f)
+    FLASH_LIGHT -> FilterGradeSpec(rScale = 1.04f, gScale = 1.04f, bScale = 1.04f, brightnessDelta = 0.16f, contrastDelta = 0.06f)
+    BW_MONO -> FilterGradeSpec(saturationScale = 0f, contrastDelta = 0.12f)
+  }
 }
 
 enum class FxStyle(val displayName: String) {
@@ -169,6 +247,7 @@ data class TimelineClip(
   val offsetX: Float = 0f,
   val offsetY: Float = 0f,
   val filterPreset: VideoFilterPreset = VideoFilterPreset.NONE,
+  val filterIntensity: Float = 1.0f,
   val brightness: Float = 0f,
   val contrast: Float = 0f,
   val saturation: Float = 0f,

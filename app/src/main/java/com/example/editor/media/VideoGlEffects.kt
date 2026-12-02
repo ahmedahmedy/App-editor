@@ -74,64 +74,7 @@ object VideoEffectFactory {
       effects.add(AnimatedClipMatrixTransformation(clip, timestampsAreZeroBased))
     }
 
-    // 4. Filter Presets
-    when (clip.filterPreset) {
-      VideoFilterPreset.BW_MONO -> effects.add(RgbFilter.createGrayscaleFilter())
-      VideoFilterPreset.WARM_FILM -> effects.add(
-        RgbMatrix { _, _ ->
-          floatArrayOf(
-            1.12f, 0f, 0f, 0f,
-            0f, 1.03f, 0f, 0f,
-            0f, 0f, 0.86f, 0f,
-            0.03f, 0.01f, 0f, 1f,
-          )
-        }
-      )
-      VideoFilterPreset.COOL_NOIR -> effects.add(
-        RgbMatrix { _, _ ->
-          floatArrayOf(
-            0.88f, 0f, 0f, 0f,
-            0f, 0.98f, 0f, 0f,
-            0f, 0f, 1.16f, 0f,
-            0f, 0f, 0.03f, 1f,
-          )
-        }
-      )
-      VideoFilterPreset.VIVID -> effects.add(
-        RgbMatrix { _, _ ->
-          floatArrayOf(
-            1.14f, 0f, 0f, 0f,
-            0f, 1.12f, 0f, 0f,
-            0f, 0f, 1.14f, 0f,
-            -0.05f, -0.05f, -0.05f, 1f,
-          )
-        }
-      )
-      VideoFilterPreset.FLASH_LIGHT -> effects.add(Brightness(0.18f))
-      VideoFilterPreset.CINEMA_GLOW -> {
-        effects.add(Contrast(0.16f))
-        effects.add(
-          RgbAdjustment.Builder()
-            .setRedScale(1.06f)
-            .setGreenScale(1.02f)
-            .setBlueScale(0.92f)
-            .build()
-        )
-      }
-      VideoFilterPreset.VHS_RETRO -> {
-        effects.add(Contrast(-0.12f))
-        effects.add(
-          RgbAdjustment.Builder()
-            .setRedScale(1.08f)
-            .setGreenScale(0.96f)
-            .setBlueScale(1.05f)
-            .build()
-        )
-      }
-      VideoFilterPreset.NONE -> Unit
-    }
-
-    // 5. Color Adjustments (Brightness, Contrast, Saturation) via native Media3 effects
+    // 4. Color Adjustments (Brightness, Contrast, Saturation) via native Media3 effects
     if (abs(clip.brightness) > 0.01f) {
       effects.add(Brightness(clip.brightness.coerceIn(-0.6f, 0.6f)))
     }
@@ -146,11 +89,13 @@ object VideoEffectFactory {
       )
     }
 
-    // 6. Custom OpenGL Shader for Exposure, Temperature, Highlights, Shadows, Sharpen, Vignette, Glitch, FX, Fade, ChromaKey
+    // 5. Custom OpenGL Shader for Filter Presets + Intensity, Exposure, Temperature, Highlights, Shadows, Sharpen, Vignette, Glitch, FX, Fade, ChromaKey
     val hasFadeAnim = clip.animIn != ClipAnimationType.NONE ||
       clip.animOut != ClipAnimationType.NONE ||
       clip.animCombo != ClipAnimationType.NONE
-    val needsShader = abs(clip.exposure) > 0.01f ||
+    val hasFilterGrade = clip.filterPreset != VideoFilterPreset.NONE && clip.filterIntensity > 0.01f
+    val needsShader = hasFilterGrade ||
+      abs(clip.exposure) > 0.01f ||
       abs(clip.temperature) > 0.01f ||
       abs(clip.highlights) > 0.01f ||
       abs(clip.shadows) > 0.01f ||
@@ -166,7 +111,7 @@ object VideoEffectFactory {
       effects.add(CutFrameGlEffect(clip, timestampsAreZeroBased, includeAnimations))
     }
 
-    // 7. Hardware Gaussian Blur
+    // 6. Hardware Gaussian Blur
     if (clip.blurAmount > 0.02f) {
       val sigma = (clip.blurAmount * 14f).coerceIn(0.5f, 14f)
       effects.add(GaussianBlur(sigma))
@@ -272,6 +217,9 @@ private class CutFramePixelShaderProgram(
     val keyG = ((keyColor ushr 8) and 0xFF) / 255f
     val keyB = (keyColor and 0xFF) / 255f
 
+    val grade = clip.filterPreset.gradeSpec()
+    val filterIntensity = if (clip.filterPreset == VideoFilterPreset.NONE) 0f else clip.filterIntensity.coerceIn(0f, 1f)
+
     try {
       program.use()
       program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
@@ -286,6 +234,12 @@ private class CutFramePixelShaderProgram(
       program.setFloatUniform("uGlitch", clip.glitchAmount.coerceIn(0f, 1f))
       program.setIntUniform("uFxMode", fxModeInt)
       program.setFloatUniform("uFxIntensity", clip.fxIntensity.coerceIn(0f, 1f))
+      program.setFloatUniform("uFilterIntensity", filterIntensity)
+      program.setFloatsUniform("uFilterRgbScale", floatArrayOf(grade.rScale, grade.gScale, grade.bScale))
+      program.setFloatsUniform("uFilterRgbShift", floatArrayOf(grade.rShift, grade.gShift, grade.bShift))
+      program.setFloatUniform("uFilterContrast", grade.contrastDelta)
+      program.setFloatUniform("uFilterSat", grade.saturationScale)
+      program.setFloatUniform("uFilterBright", grade.brightnessDelta)
       program.setFloatUniform("uAlphaScale", alphaScale)
       program.setIntUniform("uChromaEnabled", if (clip.chromaKeyEnabled) 1 else 0)
       program.setFloatsUniform("uChromaKeyRgb", floatArrayOf(keyR, keyG, keyB))
@@ -334,6 +288,12 @@ private class CutFramePixelShaderProgram(
       uniform float uGlitch;
       uniform int uFxMode;
       uniform float uFxIntensity;
+      uniform float uFilterIntensity;
+      uniform vec3 uFilterRgbScale;
+      uniform vec3 uFilterRgbShift;
+      uniform float uFilterContrast;
+      uniform float uFilterSat;
+      uniform float uFilterBright;
       uniform float uAlphaScale;
       uniform int uChromaEnabled;
       uniform vec3 uChromaKeyRgb;
@@ -437,6 +397,16 @@ private class CutFramePixelShaderProgram(
           // Film Grain
           float n = (hash12(uv * 512.0 + vec2(uTimeSec * 37.0, uTimeSec * 19.0)) - 0.5) * 0.22 * uFxIntensity;
           rgb += vec3(n);
+        }
+
+        // Filter Preset Color Grade (interpolated smoothly by uFilterIntensity)
+        if (uFilterIntensity > 0.005) {
+          vec3 graded = rgb;
+          float gLum = dot(graded, vec3(0.299, 0.587, 0.114));
+          graded = mix(vec3(gLum), graded, uFilterSat);
+          graded = graded * uFilterRgbScale + uFilterRgbShift;
+          graded = (graded - vec3(0.5)) * (1.0 + uFilterContrast) + vec3(0.5) + vec3(uFilterBright);
+          rgb = mix(rgb, clamp(graded, 0.0, 1.0), uFilterIntensity);
         }
 
         // Vignette
